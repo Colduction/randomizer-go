@@ -46,7 +46,7 @@ type uint64Stream struct {
 }
 
 func (s *uint64Stream) Read(out []byte) (int, error) {
-	fillRandomBytes(out, s)
+	fillRandomBytes(out, s.source)
 	return len(out), nil
 }
 
@@ -175,16 +175,23 @@ func putTail(out []byte, x uint64) {
 }
 
 func fillFastBytes(out []byte) {
-	i := 0
-	for ; i+8 <= len(out); i += 8 {
-		binary.LittleEndian.PutUint64(out[i:i+8], rand.Uint64())
+	for len(out) >= 32 {
+		binary.LittleEndian.PutUint64(out, rand.Uint64())
+		binary.LittleEndian.PutUint64(out[8:], rand.Uint64())
+		binary.LittleEndian.PutUint64(out[16:], rand.Uint64())
+		binary.LittleEndian.PutUint64(out[24:], rand.Uint64())
+		out = out[32:]
 	}
-	if i < len(out) {
-		putTail(out[i:], rand.Uint64())
+	for len(out) >= 8 {
+		binary.LittleEndian.PutUint64(out, rand.Uint64())
+		out = out[8:]
+	}
+	if len(out) > 0 {
+		putTail(out, rand.Uint64())
 	}
 }
 
-func fillRandomBytes(out []byte, p provider) {
+func fillRandomBytes(out []byte, p rand.Source) {
 	switch p.(type) {
 	case fastProvider:
 		fillFastBytes(out)
@@ -193,12 +200,12 @@ func fillRandomBytes(out []byte, p provider) {
 		_, _ = cryptorand.Read(out)
 		return
 	}
-	i := 0
-	for ; i+8 <= len(out); i += 8 {
-		binary.LittleEndian.PutUint64(out[i:i+8], p.Uint64())
+	for len(out) >= 8 {
+		binary.LittleEndian.PutUint64(out, p.Uint64())
+		out = out[8:]
 	}
-	if i < len(out) {
-		putTail(out[i:], p.Uint64())
+	if len(out) > 0 {
+		putTail(out, p.Uint64())
 	}
 }
 

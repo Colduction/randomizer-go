@@ -183,9 +183,9 @@ if err := g.SampleIndices(selected[:], 1000000); err != nil {
 
 `Shuffle` uses an unbiased in-place Fisher-Yates permutation with no auxiliary allocation. Nil and singleton slices need no random words. `SampleIndices` fills the supplied slice with distinct indices in `[0, population)`. Its output is an ordered random sample, not a sorted list; every ordered sample has equal probability.
 
-Shuffle recycles unused randomness within each operation using the exact widening-multiplication method of [Draper and Saad](https://www.cs.cmu.edu/~fsaad/assets/papers/2026-DraperEtAl-SODA.pdf). Recycler state is not retained across operations. Current measurements and profiling commands are recorded in [PERFORMANCE.md](PERFORMANCE.md).
+For the fast, seeded, secure, and custom word sources, shuffle can use [batched Fisher-Yates choices](https://arxiv.org/abs/2408.06213) when the product of the bounds is at most `2^60`. Each batch is accepted before its swaps are applied. Readers use [Draper and Saad's randomness recycling](https://www.cs.cmu.edu/~fsaad/assets/papers/2026-DraperEtAl-SODA.pdf) to limit input consumption. All scratch state is local to the operation.
 
-A negative population or a destination longer than the population returns `ErrInvalidSample` without changing the destination or consuming randomness. Empty samples succeed. Full samples permute the destination in place; partial samples use at most storage proportional to the sample size, independent of the population. Small samples use Floyd's ordered construction, described in [Bentley and Floyd's original paper](https://doi.org/10.1145/30401.315746). Package-level `Shuffle` and `SampleIndices` use the fast source.
+A negative population or a destination longer than the population returns `ErrInvalidSample` without changing the destination or consuming randomness. Empty samples succeed. Full samples permute the destination in place; partial samples use at most storage proportional to the sample size, independent of the population. Partial samples of up to 16 indices use [Bentley and Floyd's ordered construction](https://doi.org/10.1145/30401.315746). Larger samples use a partial Fisher-Yates permutation. The implementation uses a contiguous pool when at least half the population is requested and a sparse table otherwise. Package-level `Shuffle` and `SampleIndices` use the fast source.
 
 ## Weighted Sampling
 
@@ -199,6 +199,8 @@ index := choices.Index(g)
 ```
 
 The example chooses indices `0` and `1` with probabilities `1/4` and `3/4`; index `2` is never chosen. `NewWeighted` copies the distribution into an immutable integer alias table. Construction takes linear time and storage, and draws take expected constant time without allocating, following the [Walker-Vose alias method](https://doi.org/10.1109/32.92917) with integer thresholds and overflow-safe arithmetic.
+
+When the outcome count times the total weight is at most `2^60`, a single accepted random word can supply both the column and the threshold. Wider distributions and reader-backed draws use separate bounded choices. A column with a deterministic outcome needs no separate threshold draw.
 
 Empty or all-zero weights return `ErrInvalidWeights`. A total exceeding `math.MaxUint64` returns `ErrWeightOverflow`; totals equal to that limit are supported, including when intermediate scaled weights need more than 64 bits. Individual zero weights are valid. `Index(nil)` uses the fast source, and a nil or zero-value `Weighted` returns `-1`. The table can be shared concurrently; callers must use separate destination storage for mutable sampling operations.
 
@@ -387,7 +389,7 @@ Wrap each mutable input once, then share the resulting generator or its handles.
 
 A nil interface passed to either constructor panics immediately. Typed-nil inputs are invalid and may panic when used. Only `New()` and zero-value generators select the fast default without an explicit input.
 
-`New()` and package helpers use public [`math/rand/v2`](https://pkg.go.dev/math/rand/v2) functions. `NewSeeded` initializes synchronized ChaCha8 from all 32 supplied seed bytes. `NewSecure` uses [`crypto/rand`](https://pkg.go.dev/crypto/rand) directly and never falls back to a weaker source. Use `NewSecure` for security-sensitive output.
+`New()` and package helpers use public [`math/rand/v2`](https://pkg.go.dev/math/rand/v2) functions. `NewSeeded` initializes synchronized ChaCha8 from all 32 supplied seed bytes. `NewSecure` uses [`crypto/rand`](https://pkg.go.dev/crypto/rand) directly and never falls back to a weaker source. Use `NewSecure` for security-sensitive output. Bulk secure operations can read randomness in chunks of up to 1 KiB into operation-local storage. Filling a byte slice directly does not require that scratch buffer.
 
 `Generator.Read` returns the number of bytes filled and any full-read error, and may leave partial output. Scalar and structured generation panic when the reader cannot supply a word. Bulk fills and append operations may already have written part of their destination when a source panics.
 
@@ -399,7 +401,7 @@ A nil interface passed to either constructor panics immediately. Typed-nil input
 go generate ./...
 ```
 
-The generator in `internal/ouigen` downloads the [IEEE MA-L registry](https://standards-oui.ieee.org/oui/oui.csv), keeps the lowest three assignments for each allowlisted vendor, and fails if a vendor no longer matches so registry changes can be reviewed.
+The generator in `internal/ouigen` downloads the [IEEE MA-L registry](https://standards-oui.ieee.org/oui/oui.csv), keeps up to three distinct universal unicast assignments per allowlisted vendor in ascending order, and rejects missing vendors or conflicting selected assignments.
 
 ## Thread Safety
 

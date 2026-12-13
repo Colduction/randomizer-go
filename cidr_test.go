@@ -1,7 +1,11 @@
 package randomizer_test
 
 import (
+	"bytes"
 	"net"
+	"net/netip"
+	"slices"
+	"sync"
 	"testing"
 
 	"github.com/colduction/randomizer-go"
@@ -36,6 +40,69 @@ func TestNetworkCIDR(t *testing.T) {
 			for i, b := range ipNet.IP {
 				if b&^ipNet.Mask[i] != 0 {
 					t.Fatalf("CIDR(%v, %d) host bit set in byte %d", tc.kind, tc.prefix, i)
+				}
+			}
+		}
+	}
+}
+
+func TestNetworkPrefixBits(t *testing.T) {
+	raw := [16]byte{0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0x98, 0x76, 0x54, 0x32, 0x10, 0xfe, 0xdc, 0xba}
+	for _, kind := range []randomizer.CIDRKind{randomizer.IPv4CIDR, randomizer.IPv6CIDR, randomizer.IPv6ULAPrefix, 255} {
+		for length := range 256 {
+			base := netip.AddrFrom4([4]byte(raw[:4]))
+			bits := min(length, 32)
+			switch kind {
+			case randomizer.IPv6CIDR:
+				base = netip.AddrFrom16(raw)
+				bits = min(length, 128)
+			case randomizer.IPv6ULAPrefix:
+				var ula [16]byte
+				ula[0] = 0xfd
+				copy(ula[1:6], raw[:5])
+				base = netip.AddrFrom16(ula)
+				bits = 48
+			}
+			want := netip.PrefixFrom(base, bits).Masked()
+			r := bytes.NewReader(raw[:])
+			g := randomizer.FromReader(r)
+			consumed := (bits + 63) / 64 * 8
+			prefix := g.Network.Prefix(kind, uint8(length))
+			if prefix != want || len(raw)-r.Len() != consumed {
+				t.Fatalf("Prefix(%d,%d) = %v, consumed %d bytes, want %v and %d bytes", kind, length, prefix, len(raw)-r.Len(), want, consumed)
+			}
+			r.Reset(raw[:])
+			network := g.Network.CIDR(kind, uint8(length))
+			if !slices.Equal(network.IP, want.Addr().AsSlice()) || !slices.Equal(network.Mask, net.CIDRMask(bits, base.BitLen())) || len(raw)-r.Len() != consumed {
+				t.Fatalf("CIDR(%d,%d) = %v, consumed %d bytes, want %v and %d bytes", kind, length, network, len(raw)-r.Len(), want, consumed)
+			}
+		}
+	}
+}
+
+func TestNetworkHostBits(t *testing.T) {
+	for _, base := range []netip.Addr{netip.MustParseAddr("10.37.171.254"), netip.MustParseAddr("2001:db8:3210:fedc:1234:5678:9abc:def0")} {
+		for bits := 0; bits <= base.BitLen(); bits++ {
+			prefix := netip.PrefixFrom(base, bits)
+			network := &net.IPNet{IP: base.AsSlice(), Mask: net.CIDRMask(bits, base.BitLen())}
+			for _, word := range []uint64{0, ^uint64(0)} {
+				want := prefix.Masked().Addr().AsSlice()
+				if word != 0 {
+					for i := range want {
+						want[i] |= ^network.Mask[i]
+					}
+				}
+				count := (base.BitLen() - bits + 63) / 64
+				src := newSeqProvider(t, word, word)
+				g := randomizer.FromSource(src)
+				got := g.Network.AddrIn(prefix)
+				if !slices.Equal(got.AsSlice(), want) || src.i != count {
+					t.Fatalf("AddrIn(%v) = %v, took %d words, want %v and %d words", prefix, got, src.i, net.IP(want), count)
+				}
+				src = newSeqProvider(t, word, word)
+				gotIP := randomizer.FromSource(src).Network.IPInCIDR(nil, network)
+				if !slices.Equal(gotIP, want) || src.i != count {
+					t.Fatalf("IPInCIDR(%v) = %v, took %d words, want %v and %d words", network, gotIP, src.i, net.IP(want), count)
 				}
 			}
 		}
@@ -121,7 +188,7 @@ func BenchmarkNetworkIPInCIDR6(b *testing.B) {
 
 func TestNetworkIPInCIDRMappedIPv4(t *testing.T) {
 	g := randomizer.FromSource(fixedProvider(0x0123456789abcdef))
-	for _, address := range []net.IP{net.IP{10, 1, 2, 3}, net.ParseIP("::ffff:10.1.2.3")} {
+	for _, address := range []net.IP{{10, 1, 2, 3}, net.ParseIP("::ffff:10.1.2.3")} {
 		for _, mask := range []net.IPMask{net.CIDRMask(0, 32), net.CIDRMask(24, 32), net.CIDRMask(0, 128), net.CIDRMask(80, 128), net.CIDRMask(120, 128), net.CIDRMask(128, 128)} {
 			network := &net.IPNet{IP: address, Mask: mask}
 			got := g.Network.IPInCIDR(nil, network)
@@ -129,5 +196,27 @@ func TestNetworkIPInCIDRMappedIPv4(t *testing.T) {
 				t.Fatalf("IPInCIDR(%v) = %v, want 4-byte IPv4 inside network", network, got)
 			}
 		}
+	}
+}
+
+func TestNetworkConcurrentIPv6(t *testing.T) {
+	for _, g := range []*randomizer.Generator{randomizer.NewSecure(), randomizer.NewSeeded([32]byte{1})} {
+		var group sync.WaitGroup
+		for range 4 {
+			group.Go(func() {
+				var buf [16]byte
+				for _, length := range []uint8{0, 1, 63, 64, 65, 127, 128} {
+					prefix := g.Network.Prefix(randomizer.IPv6CIDR, length)
+					if got := g.Network.AddrIn(prefix); !prefix.Contains(got) {
+						t.Errorf("AddrIn(%v) = %v", prefix, got)
+					}
+					network := g.Network.CIDR(randomizer.IPv6CIDR, length)
+					if got := g.Network.IPInCIDR(buf[:0], network); !network.Contains(got) {
+						t.Errorf("IPInCIDR(%v) = %v", network, got)
+					}
+				}
+			})
+		}
+		group.Wait()
 	}
 }

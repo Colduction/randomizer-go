@@ -11,7 +11,6 @@ import (
 // Identical seeds and sequential calls reproduce results within one version;
 // concurrent ordering and sequences across versions are unspecified.
 type Generator struct {
-
 	// Network generates network values using this generator's source.
 	Network NetworkGenerator
 
@@ -19,6 +18,7 @@ type Generator struct {
 	Telecom TelecomGenerator
 
 	provider provider
+
 	// Word generates byte strings using this generator's source.
 	Word WordGenerator
 }

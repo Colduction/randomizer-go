@@ -22,8 +22,6 @@ type UnsignedIntegers interface {
 }
 
 const (
-	signMask uint64 = 1 << 63
-
 	inv24 float32 = 1.0 / (1 << 24)
 	inv53 float64 = 1.0 / (1 << 53)
 )
@@ -66,12 +64,7 @@ func IntInterval[T SignedIntegers](min, max T) T {
 	if min > max {
 		min, max = max, min
 	}
-	var (
-		minU = uint64(int64(min)) ^ signMask
-		maxU = uint64(int64(max)) ^ signMask
-	)
-	v := boundedFrom(rand.Uint64(), maxU-minU, fastProvider{})
-	return T(int64((minU + v) ^ signMask))
+	return min + T(boundedFrom(rand.Uint64(), uint64(max)-uint64(min), fastProvider{}))
 }
 
 // Uint returns a random integer constrained by [UnsignedIntegers].
@@ -122,7 +115,7 @@ func (g *Generator) IntInterval[T SignedIntegers](min, max T) T {
 	}
 	s := openProvider(g.source())
 	defer s.close()
-	return T(uint64(int64(min)) + uniformUint64n(uint64(int64(max))-uint64(int64(min)), s.provider))
+	return T(uint64(min) + uniformUint64n(uint64(max)-uint64(min), s.provider))
 }
 
 // UintInterval returns a value in [min, max), swapping reversed bounds.
@@ -204,7 +197,7 @@ func (g *Generator) FillIntInterval[T SignedIntegers](dst []T, min, max T) {
 	}
 	s := openProvider(g.source())
 	defer s.close()
-	fillBounded(dst, uint64(int64(min)), uint64(int64(max))-uint64(int64(min)), s.provider)
+	fillBounded(dst, uint64(min), uint64(max)-uint64(min), s.provider)
 }
 
 // FillUintInterval fills caller-owned storage with values in [min, max).
@@ -272,17 +265,28 @@ func fillIntegers[T Integers](dst []T, p provider) {
 	width := uint(unsafe.Sizeof(value) * 8)
 	if width < 64 {
 		_, fast := p.(fastProvider)
-		for i := 0; i < len(dst); {
+		count := int(64 / width)
+		for len(dst) >= count {
 			var x uint64
 			if fast {
 				x = rand.Uint64()
 			} else {
 				x = p.Uint64()
 			}
-			for range min(int(64/width), len(dst)-i) {
+			dst[0], dst[1] = T(x), T(x>>width)
+			if width <= 16 {
+				dst[2], dst[3] = T(x>>(2*width)), T(x>>(3*width))
+			}
+			if width == 8 {
+				dst[4], dst[5], dst[6], dst[7] = T(x>>32), T(x>>40), T(x>>48), T(x>>56)
+			}
+			dst = dst[count:]
+		}
+		if len(dst) != 0 {
+			x := p.Uint64()
+			for i := range dst {
 				dst[i] = T(x)
 				x >>= width
-				i++
 			}
 		}
 		return
@@ -305,41 +309,76 @@ func fillBounded[T Integers](dst []T, base, span uint64, p provider) {
 		}
 		return
 	}
+	if len(dst) == 0 {
+		return
+	}
+	secure := secureWordBuffer(p)
 	if span&(span-1) == 0 {
 		width := bits.TrailingZeros64(span)
-		for i := 0; i < len(dst); {
-			x := p.Uint64()
-			for range min(64/width, len(dst)-i) {
-				dst[i] = T(base + (x & (span - 1)))
-				x >>= width
-				i++
+		count := 64 / width
+		for len(dst) > 0 {
+			var x uint64
+			if secure != nil {
+				x = secure.next(1 + (len(dst)-1)/count)
+			} else {
+				x = p.Uint64()
 			}
+			take := min(count, len(dst))
+			for i := range dst[:take] {
+				dst[i] = T(base + (x & (span - 1)))
+				x >>= uint(width) & 63
+			}
+			dst = dst[take:]
 		}
 		return
 	}
-	spec := newBatchSpec(span)
-	fullThreshold := -spec.prod % spec.prod
-	for i := 0; i < len(dst); {
-		take := min(int(spec.k), len(dst)-i)
-		threshold := fullThreshold
-		if take != int(spec.k) {
+	if span >= 1<<32 && secure == nil {
+		threshold := -span % span
+		for i := range dst {
+			hi, lo := bits.Mul64(p.Uint64(), span)
+			for lo < threshold {
+				hi, lo = bits.Mul64(p.Uint64(), span)
+			}
+			dst[i] = T(base + hi)
+		}
+		return
+	}
+	spec := intervalBatch(span)
+	count := int(spec.k)
+	threshold := spec.threshold
+	for len(dst) > 0 {
+		if len(dst) < count {
+			count = len(dst)
 			prod := uint64(1)
-			for range take {
+			for range count {
 				prod *= span
 			}
 			threshold = -prod % prod
 		}
+		batch := dst[:count]
 		for {
-			x := p.Uint64()
-			for j := range take {
+			var x uint64
+			if secure != nil {
+				x = secure.next(1 + (len(dst)-1)/count)
+			} else {
+				x = p.Uint64()
+			}
+			for i := range batch {
 				var hi uint64
 				hi, x = bits.Mul64(x, span)
-				dst[i+j] = T(base + hi)
+				batch[i] = T(base + hi)
 			}
 			if x >= threshold {
 				break
 			}
 		}
-		i += take
+		dst = dst[count:]
 	}
+}
+
+func intervalBatch(span uint64) batchSpec {
+	if span < uint64(len(batchSpecs)) {
+		return batchSpecs[span]
+	}
+	return newBatchSpec(span)
 }

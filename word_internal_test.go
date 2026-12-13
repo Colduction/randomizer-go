@@ -3,6 +3,7 @@ package randomizer
 import (
 	"bytes"
 	"math/bits"
+	"slices"
 	"testing"
 )
 
@@ -140,6 +141,59 @@ func TestWordPowerOfTwoUsesAllLanes(t *testing.T) {
 	w := WordGenerator{provider: FromSource(source).provider}
 	if got := w.String(HexLowerAlphabet, 16); got != "0123456789abcdef" || source.i != 1 {
 		t.Fatalf("hex lanes=%q calls=%d", got, source.i)
+	}
+}
+
+func TestWordBatchThresholds(t *testing.T) {
+	for n := uint64(2); n <= 256; n++ {
+		spec := batchSpecs[n]
+		product := uint64(1)
+		for k := 1; k <= int(spec.k); k++ {
+			product *= n
+			threshold := -product % product
+			for _, lo := range []uint64{0, threshold - 1, threshold, threshold + 1, spec.threshold - 1, spec.threshold} {
+				if spec.accept(lo, n, k) != (lo >= threshold) {
+					t.Fatalf("alphabet=%d length=%d low=%d threshold=%d", n, k, lo, threshold)
+				}
+			}
+		}
+	}
+}
+
+func TestWordDictionaryBoundaries(t *testing.T) {
+	for _, size := range []int{255, 256, 257, 511, 512, 513, 1025} {
+		dictionary := bytes.Repeat([]byte{255}, size)
+		dictionary[0], dictionary[1], dictionary[size-1] = 0, 127, 0
+		sorted := bytes.Clone(dictionary)
+		slices.Sort(sorted)
+		eligible := make([]byte, 0, size)
+		for _, mode := range []WordMode{IndependentSymbols, NoAdjacentRepeats} {
+			if mode == IndependentSymbols && size <= 256 {
+				continue
+			}
+			values := make([]uint64, size)
+			want := make([]byte, size)
+			for i := range want {
+				eligible = eligible[:0]
+				for _, c := range sorted {
+					if mode == NoAdjacentRepeats && i > 0 && c == want[i-1] {
+						continue
+					}
+					eligible = append(eligible, c)
+				}
+				rank := i % len(eligible)
+				values[i] = wordForRank(uint64(rank), uint64(len(eligible)))
+				want[i] = eligible[rank]
+			}
+			source := &wordSequence{t: t, values: values}
+			w := FromSource(source).Word.WithMode(mode)
+			storage := make([]byte, len(want))
+			copy(storage, dictionary)
+			got := w.AppendCustomFromBytes(storage[:0], storage[:size], len(want))
+			if !bytes.Equal(got, want) || source.i != len(want) {
+				t.Fatalf("mode=%d size=%d differs from weighted ranks after %d draws", mode, size, source.i)
+			}
+		}
 	}
 }
 

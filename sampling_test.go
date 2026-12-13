@@ -1,8 +1,10 @@
 package randomizer
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"math"
 	"math/bits"
 	"math/rand/v2"
 	"runtime"
@@ -101,6 +103,109 @@ func TestShuffleExhaustive(t *testing.T) {
 	}
 }
 
+func TestShuffleBatchedExhaustive(t *testing.T) {
+	for n := 2; n <= 8; n++ {
+		var bounds []uint64
+		for remaining := n; remaining > 1; {
+			bound := uint64(remaining)
+			if remaining >= 4 {
+				bound *= uint64((remaining - 1) * (remaining - 2) * (remaining - 3))
+				remaining -= 4
+			} else {
+				remaining--
+			}
+			bounds = append(bounds, bound)
+		}
+		seen := make(map[[8]byte]bool)
+		forEachSamplingPath(bounds, func(words []uint64) {
+			var values [8]byte
+			for i := range n {
+				values[i] = byte(i)
+			}
+			source := &samplingScript{words: words}
+			FromSource(source).Shuffle(values[:n])
+			if seen[values] || source.next != len(words) {
+				t.Fatalf("length %d: duplicate permutation or wrong word count for %v", n, values)
+			}
+			seen[values] = true
+		})
+		want := 1
+		for i := 2; i <= n; i++ {
+			want *= i
+		}
+		if len(seen) != want {
+			t.Fatalf("length %d: %d permutations, want %d", n, len(seen), want)
+		}
+	}
+}
+
+func TestShuffleBatchBoundaries(t *testing.T) {
+	for _, n := range []int{4, 5, 6, 7, 127, 128, 129, 130, 131, 32767, 32768, 32769, 32770} {
+		values := make([]int, n)
+		words := make([]uint64, n+1)
+		for i := range values {
+			values[i] = i
+			words[i+1] = ^uint64(0)
+		}
+		source := &samplingScript{words: words}
+		FromSource(source).Shuffle(values)
+		if source.next < 2 || !slices.IsSorted(values) {
+			t.Fatalf("length %d: rejected batch changed order", n)
+		}
+		secure := NewSecure()
+		if got := testing.AllocsPerRun(3, func() { secure.Shuffle(values) }); got != 0 {
+			t.Fatalf("length %d: %v allocations", n, got)
+		}
+		slices.Sort(values)
+		for i, v := range values {
+			if i != v {
+				t.Fatalf("length %d: sorted[%d]=%d", n, i, v)
+			}
+		}
+	}
+}
+
+func TestShuffleLargeBoundFailure(t *testing.T) {
+	source := &samplingScript{words: []uint64{math.MaxUint64}}
+	g := FromSource(source)
+	func() {
+		defer func() {
+			if got := recover(); got != "unexpected random draw" || source.next != 1 {
+				t.Fatalf("panic = %v after %d draws", got, source.next)
+			}
+		}()
+		g.Shuffle(make([]struct{}, 1<<30+1))
+	}()
+	source.words = append(source.words, 17)
+	if got := g.Uint[uint64](); got != 17 {
+		t.Fatalf("word after failure = %d", got)
+	}
+}
+
+func TestSampleDensePoolBoundaries(t *testing.T) {
+	for _, n := range []int{1023, 1024, 1025, 65535, 65536, 65537} {
+		dst := make([]int, n/2+1)
+		g := NewSeeded([32]byte{19})
+		if err := g.SampleIndices(dst, n); err != nil {
+			t.Fatal(err)
+		}
+		seen := make([]bool, n)
+		for _, v := range dst {
+			if v < 0 || v >= n || seen[v] {
+				t.Fatalf("population %d: duplicate or invalid value %d", n, v)
+			}
+			seen[v] = true
+		}
+		for i := range dst {
+			dst[i] = 0
+		}
+		sampleDense(dst, n)
+		if dst[1] != n-1 {
+			t.Fatalf("population %d: maximum index %d", n, dst[1])
+		}
+	}
+}
+
 func TestSampleIndicesExhaustive(t *testing.T) {
 	for population := 0; population <= 6; population++ {
 		for k := 0; k <= population; k++ {
@@ -152,7 +257,18 @@ func TestSampleSparseExhaustive(t *testing.T) {
 			counts := make(map[string]int)
 			forEachSamplingPath(bounds, func(words []uint64) {
 				dst := make([]int, k)
-				sampleSparse(dst, population, &samplingScript{words: words})
+				for i, x := range words {
+					choice, _ := bits.Mul64(x, uint64(population-i))
+					dst[i] = int(choice)
+				}
+				dense := slices.Clone(dst)
+				small := slices.Clone(dst)
+				sampleSparse(dst, population)
+				sampleDense(dense, population)
+				sampleSmallSparse(small, population)
+				if !slices.Equal(dst, dense) || !slices.Equal(dst, small) {
+					t.Fatalf("dense %v, stack %v and sparse %v differ", dense, small, dst)
+				}
 				if !validSample(dst, population) {
 					t.Fatalf("sparse sample %d of %d produced %v", k, population, dst)
 				}
@@ -171,6 +287,94 @@ func TestSampleSparseExhaustive(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestSampleFloydBatched(t *testing.T) {
+	for population := 2; population <= 7; population++ {
+		for k := 1; k < population; k++ {
+			var bounds []uint64
+			want := 1
+			for i := 0; i < k; i += 2 {
+				bound := population - i
+				if i+1 < k {
+					bound *= population - i - 1
+				}
+				bounds = append(bounds, uint64(bound))
+				want *= bound
+			}
+			seen := make(map[string]bool)
+			forEachSamplingPath(bounds, func(words []uint64) {
+				dst := make([]int, k)
+				sampleFloydBatched(dst, population, &samplingScript{words: words})
+				if !validSample(dst, population) {
+					t.Fatalf("invalid sample %v from %d", dst, population)
+				}
+				seen[fmt.Sprint(dst)] = true
+			})
+			if len(seen) != want {
+				t.Fatalf("got %d ordered samples of %d from %d, want %d", len(seen), k, population, want)
+			}
+		}
+	}
+}
+
+func TestSampleSparseCollisions(t *testing.T) {
+	for _, step := range []int{0, 128} {
+		choices := make([]int, 64)
+		for i := range choices {
+			choices[i] = 127 + i*step
+		}
+		want := slices.Clone(choices)
+		sampleSparse(want, math.MaxInt)
+		sampleSmallSparse(choices, math.MaxInt)
+		if !slices.Equal(choices, want) || !validSample(choices, math.MaxInt) {
+			t.Fatalf("step %d: stack sample %v, want %v", step, choices, want)
+		}
+	}
+}
+
+func TestSampleChoices(t *testing.T) {
+	for _, count := range []int{8, 17, 64, 65, 257, 512} {
+		dst := make([]int, count)
+		if err := NewSecure().SampleIndices(dst, 1024); err != nil || !validSample(dst, 1024) {
+			t.Fatalf("secure count %d: %v, err %v", count, dst, err)
+		}
+	}
+	for _, population := range []int{1<<30 - 1, 1 << 30, 1<<30 + 1, math.MaxInt} {
+		words := make([]uint64, 66)
+		for i := 1; i < len(words); i++ {
+			words[i] = math.MaxUint64
+		}
+		source := &samplingScript{words: words}
+		dst := make([]int, 65)
+		if err := FromSource(source).SampleIndices(dst, population); err != nil {
+			t.Fatal(err)
+		}
+		for i, v := range dst {
+			if v != population-i-1 {
+				t.Fatalf("index %d: got %d from %d", i, v, population)
+			}
+		}
+	}
+	for _, count := range []int{2, 17, 64, 65, 257} {
+		data := bytes.NewReader(bytes.Repeat([]byte{0xff}, 8*count))
+		dst := make([]int, count)
+		if err := FromReader(data).SampleIndices(dst, 1000); err != nil || data.Len() != 0 || !validSample(dst, 1000) {
+			t.Fatalf("reader count %d: %v, %d bytes left, err %v", count, dst, data.Len(), err)
+		}
+		if err := NewSecure().SampleIndices(dst, math.MaxInt); err != nil || !validSample(dst, math.MaxInt) {
+			t.Fatalf("secure count %d: %v, err %v", count, dst, err)
+		}
+	}
+}
+
+func TestShuffleFiniteReader(t *testing.T) {
+	data := bytes.NewReader(bytes.Repeat([]byte{0xff}, 16))
+	values := []int{1, 2, 3}
+	FromReader(data).Shuffle(values)
+	if !slices.IsSorted(values) || data.Len() != 0 {
+		t.Fatalf("shuffle %v, %d bytes left", values, data.Len())
 	}
 }
 
@@ -314,7 +518,7 @@ func TestSamplingForcedRejection(t *testing.T) {
 
 func TestSamplingAllocs(t *testing.T) {
 	var values [256]int
-	for _, count := range []int{0, 8, 16, 256} {
+	for _, count := range []int{0, 8, 16, 17, 64, 256} {
 		if got := testing.AllocsPerRun(100, func() {
 			if err := SampleIndices(values[:count], 256); err != nil {
 				panic(err)
@@ -322,6 +526,14 @@ func TestSamplingAllocs(t *testing.T) {
 		}); got != 0 {
 			t.Fatalf("sample length %d allocates %v times", count, got)
 		}
+	}
+	var dense [512]int
+	if got := testing.AllocsPerRun(100, func() {
+		if err := SampleIndices(dense[:], 1024); err != nil {
+			panic(err)
+		}
+	}); got != 0 {
+		t.Fatalf("dense sample allocates %v times", got)
 	}
 	if got := testing.AllocsPerRun(100, func() { Shuffle(values[:]) }); got != 0 {
 		t.Fatalf("shuffle allocates %v times", got)
@@ -364,9 +576,10 @@ func BenchmarkShuffle(b *testing.B) {
 			for _, mode := range []string{"default", "seeded", "secure"} {
 				b.Run(mode, func(b *testing.B) {
 					var g *Generator
-					if mode == "seeded" {
+					switch mode {
+					case "seeded":
 						g = NewSeeded([32]byte{1})
-					} else if mode == "secure" {
+					case "secure":
 						g = NewSecure()
 					}
 					values := make([]int, size)
@@ -405,5 +618,36 @@ func BenchmarkSampleIndices(b *testing.B) {
 			}
 			runtime.KeepAlive(dst)
 		})
+	}
+}
+
+func BenchmarkPartialSamples(b *testing.B) {
+	for _, tc := range []struct {
+		name              string
+		count, population int
+	}{
+		{"small", 8, 1_000_000},
+		{"sparse17", 17, 1_000_000},
+		{"sparse64", 64, 1_000_000},
+		{"sparse65", 65, 1_000_000},
+		{"dense64", 64, 128},
+		{"dense512", 512, 1024},
+	} {
+		for _, mode := range []string{"fast", "secure"} {
+			b.Run(tc.name+"/"+mode, func(b *testing.B) {
+				g := New()
+				if mode == "secure" {
+					g = NewSecure()
+				}
+				dst := make([]int, tc.count)
+				b.ReportAllocs()
+				for b.Loop() {
+					if err := g.SampleIndices(dst, tc.population); err != nil {
+						b.Fatal(err)
+					}
+				}
+				runtime.KeepAlive(dst)
+			})
+		}
 	}
 }

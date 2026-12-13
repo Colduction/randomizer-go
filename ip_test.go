@@ -257,3 +257,26 @@ func BenchmarkNetworkIPv6EUI64(b *testing.B) {
 		benchIP = randomizer.Network.IPv6EUI64(benchBuffer[:0], randomizer.IPv6LinkLocal, mac)
 	}
 }
+
+func TestNetworkAddressRejection(t *testing.T) {
+	g := randomizer.FromSource(newSeqProvider(t, 0, 0xffffff, 1))
+	if got := g.Network.Addr(randomizer.IPv4Loopback); got.String() != "127.0.0.1" {
+		t.Fatalf("loopback = %v", got)
+	}
+	g = randomizer.FromSource(newSeqProvider(t, 0, 0, ^uint64(0), 1))
+	if got := g.Network.Addr(randomizer.IPv6Public); got.String() != "2000::1" {
+		t.Fatalf("public IPv6 = %v", got)
+	}
+	secure := randomizer.NewSecure()
+	if ip := secure.Network.IP(nil, randomizer.IPv6Any); len(ip) != net.IPv6len {
+		t.Fatalf("IPv6Any length %d", len(ip))
+	}
+	if got := testing.AllocsPerRun(100, func() {
+		addr := secure.Network.Addr(randomizer.IPv6Public)
+		if b := addr.As16(); b[0]>>5 != 1 || !addr.IsGlobalUnicast() {
+			t.Fatalf("public IPv6 = %v", addr)
+		}
+	}); got != 0 {
+		t.Fatalf("secure IPv6 allocated %v times", got)
+	}
+}

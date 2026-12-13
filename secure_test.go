@@ -1,10 +1,14 @@
 package randomizer
 
 import (
+	"crypto/fips140"
+	"crypto/rand"
 	"fmt"
 	"math"
+	"slices"
 	"sync"
 	"testing"
+	"testing/cryptotest"
 	"unsafe"
 )
 
@@ -19,6 +23,39 @@ type secureUint32 uint32
 type secureUint64 uint64
 type secureUint uint
 type secureUintptr uintptr
+
+func TestSecureIntervalStream(t *testing.T) {
+	canReplay := fips140.Version() != "v1.0.0"
+	const words = secureBufferSize / 8
+	for _, span := range []uint64{1, 2, 256, 257, 1000, 1 << 32, 1<<32 + 1, 1 << 63, 1<<63 + 1, math.MaxUint64} {
+		for _, length := range []int{0, 1, words - 1, words, words + 1, 257, 2049} {
+			if canReplay {
+				cryptotest.SetGlobalRandom(t, 123)
+			}
+			g := NewSecure()
+			got := make([]uint64, length+1)
+			g.FillUintInterval(got[:length], span, 0)
+			for _, x := range got[:length] {
+				if x >= span {
+					t.Fatalf("value %d outside [0,%d) for length %d", x, span, length)
+				}
+			}
+			if !canReplay {
+				continue
+			}
+			got[length] = g.Uint[uint64]()
+
+			cryptotest.SetGlobalRandom(t, 123)
+			replay := FromReader(rand.Reader)
+			want := make([]uint64, length+1)
+			replay.FillUintInterval(want[:length], 0, span)
+			want[length] = replay.Uint[uint64]()
+			if !slices.Equal(got, want) {
+				t.Fatalf("secure fill or following word differs for span=%d length=%d", span, length)
+			}
+		}
+	}
+}
 
 func TestSecureIntegerFills(t *testing.T) {
 	g := NewSecure()
@@ -63,7 +100,7 @@ func testSecureIntegerFill[T Integers](t *testing.T, fill func([]T)) {
 				t.Fatalf("decoded[%d]=%v, want %v", i, decoded[i], T(word))
 			}
 		}
-		chunk := 256 / width
+		chunk := secureBufferSize / width
 		for _, length := range []int{0, 1, chunk - 1, chunk, chunk + 1, 2*chunk + 3} {
 			storage := make([]T, length+2)
 			storage[0], storage[len(storage)-1] = T(0x55), T(0x55)
@@ -103,7 +140,7 @@ func testSecureFloatFill[T ~float32 | ~float64](t *testing.T, fill func([]T)) {
 				t.Fatalf("decoded[%d]=%v, want %v", i, decoded[i], want[i])
 			}
 		}
-		chunk := 256 / width
+		chunk := secureBufferSize / width
 		for _, length := range []int{0, 1, chunk - 1, chunk, chunk + 1, 2*chunk + 3} {
 			storage := make([]T, length+2)
 			storage[0], storage[len(storage)-1] = -1, -1
@@ -112,7 +149,7 @@ func testSecureFloatFill[T ~float32 | ~float64](t *testing.T, fill func([]T)) {
 				t.Fatalf("length=%d changed neighboring storage", length)
 			}
 			for i, number := range storage[1 : len(storage)-1] {
-				if !(number >= 0 && number < 1) {
+				if number < 0 || number >= 1 || math.IsNaN(float64(number)) {
 					t.Fatalf("length=%d value[%d]=%v outside [0,1)", length, i, number)
 				}
 			}
@@ -147,7 +184,7 @@ func TestSecureFillConcurrent(t *testing.T) {
 				g.FillUint(integers[:])
 				g.FillFloat64(floats[:])
 				for _, number := range floats {
-					if !(number >= 0 && number < 1) {
+					if number < 0 || number >= 1 || math.IsNaN(float64(number)) {
 						t.Errorf("concurrent float %v outside [0,1)", number)
 					}
 				}

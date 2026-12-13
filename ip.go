@@ -124,6 +124,17 @@ func (g NetworkGenerator) IP(dst []byte, kind IPKind) net.IP {
 }
 
 func (g NetworkGenerator) fillIP(dst []byte, kind IPKind) {
+	if _, secure := g.provider.(cryptoProvider); secure && kind == IPv6Public {
+		for {
+			hi, lo := g.addressWords()
+			hi = hi&^(7<<61) | 1<<61
+			if isPublicIPv6(hi) && !reservedInterfaceID(lo) {
+				binary.BigEndian.PutUint64(dst, hi)
+				binary.BigEndian.PutUint64(dst[8:], lo)
+				return
+			}
+		}
+	}
 	s := openProvider(g.provider)
 	defer s.close()
 	fillIP(dst, kind, s.provider)

@@ -81,8 +81,9 @@ const (
 )
 
 type batchSpec struct {
-	prod uint64
-	k    uint8
+	prod      uint64
+	threshold uint64
+	k         uint8
 }
 
 func newBatchSpec(n uint64) batchSpec {
@@ -100,7 +101,7 @@ func newBatchSpec(n uint64) batchSpec {
 	for k > 1 && -prod%prod > 1<<60 {
 		prod, k = prod/n, k-1
 	}
-	return batchSpec{prod: prod, k: k}
+	return batchSpec{prod: prod, k: k, threshold: -prod % prod}
 }
 
 var batchSpecs = func() (specs [257]batchSpec) {
@@ -220,49 +221,58 @@ func appendCustom[S ~string | ~[]byte](w WordGenerator, dst []byte, dictionary S
 		return dst
 	}
 	var (
-		snapshot   [256]byte
-		cumulative [256]uint64
-		distinct   int
+		snapshot [256]byte
+		offsets  [257]uint64
+		distinct int
 	)
-	weighted := w.mode == NoAdjacentRepeats || len(dictionary) > len(snapshot)
-	first := dictionary[0]
-	constant := true
-	for i := range len(dictionary) {
-		c := dictionary[i]
-		if c != first {
-			constant = false
+	counts := offsets[1:]
+	large := len(dictionary) > len(snapshot)
+	if large {
+		countBytes(dictionary, counts)
+	} else {
+		copy(snapshot[:], dictionary)
+		if w.mode == NoAdjacentRepeats {
+			for _, c := range snapshot[:len(dictionary)] {
+				if counts[c] == 0 {
+					distinct++
+				}
+				counts[c]++
+			}
+		} else if string(dictionary[1:]) == string(dictionary[:len(dictionary)-1]) {
+			distinct = 1
 		}
-		if i < len(snapshot) {
-			snapshot[i] = c
+	}
+	indexed := distinct > 2 && distinct < len(dictionary)
+	compact := large || distinct == 2 && len(dictionary) > 2
+	if indexed {
+		var start uint64
+		for c, weight := range counts {
+			end := start + weight
+			counts[c] = end
+			for ; start < end; start++ {
+				snapshot[start] = byte(c)
+			}
 		}
-		if weighted {
-			if cumulative[c] == 0 {
+	} else if compact {
+		var total uint64
+		distinct = 0
+		for c, weight := range counts {
+			if weight != 0 {
+				total += weight
+				snapshot[distinct] = byte(c)
+				counts[distinct] = total
 				distinct++
 			}
-			cumulative[c]++
 		}
 	}
 	if w.mode == NoAdjacentRepeats && distinct == 1 && length > 1 {
 		return dst
 	}
-	weighted = len(dictionary) > len(snapshot) || w.mode == NoAdjacentRepeats && distinct != len(dictionary)
-	if weighted {
-		var total uint64
-		distinct = 0
-		for c := range len(cumulative) {
-			weight := cumulative[c]
-			if weight != 0 {
-				total += weight
-				snapshot[distinct] = byte(c)
-				cumulative[distinct] = total
-				distinct++
-			}
-		}
-	}
 	offset := len(dst)
 	dst = slices.Grow(dst, length)[:offset+length]
 	out := dst[offset:]
-	if constant {
+	if distinct == 1 {
+		first := snapshot[0]
 		for i := range out {
 			out[i] = first
 		}
@@ -271,8 +281,10 @@ func appendCustom[S ~string | ~[]byte](w WordGenerator, dst []byte, dictionary S
 	session := openProvider(w.provider)
 	defer session.close()
 	switch {
-	case weighted:
-		fillWeighted(out, snapshot[:distinct], cumulative[:distinct], w.mode == NoAdjacentRepeats, session.provider)
+	case indexed:
+		fillIndexed(out, &snapshot, &offsets, session.provider)
+	case compact:
+		fillWeighted(out, snapshot[:distinct], counts[:distinct], w.mode == NoAdjacentRepeats, session.provider)
 	case w.mode == NoAdjacentRepeats:
 		fillBatchedNoRepeat(out, snapshot[:len(dictionary)], session.provider)
 	default:
@@ -281,15 +293,27 @@ func appendCustom[S ~string | ~[]byte](w WordGenerator, dst []byte, dictionary S
 	return dst
 }
 
+func countBytes[S ~string | ~[]byte](dictionary S, counts []uint64) {
+	const block = 256
+	for len(dictionary) >= block {
+		if string(dictionary[1:block]) == string(dictionary[:block-1]) {
+			counts[dictionary[0]] += block
+		} else {
+			for i := range block {
+				counts[dictionary[i]]++
+			}
+		}
+		dictionary = dictionary[block:]
+	}
+	for i := range len(dictionary) {
+		counts[dictionary[i]]++
+	}
+}
+
 func fillIndependent[S ~string | ~[]byte](out []byte, dictionary S, p provider) {
 	n := uint64(len(dictionary))
-	if n == 1 {
-		for i := range out {
-			out[i] = dictionary[0]
-		}
-		return
-	}
 	_, fast := p.(fastProvider)
+	secure := secureWordBuffer(p)
 	if n&(n-1) == 0 {
 		shift := uint(bits.TrailingZeros64(n))
 		batch := 64 / int(shift)
@@ -297,85 +321,113 @@ func fillIndependent[S ~string | ~[]byte](out []byte, dictionary S, p provider) 
 			var x uint64
 			if fast {
 				x = rand.Uint64()
+			} else if secure != nil {
+				x = secure.next(1 + (len(out)-1-i)/batch)
 			} else {
 				x = p.Uint64()
 			}
 			end := i + min(batch, len(out)-i)
 			for ; i < end; i++ {
 				out[i] = dictionary[x&(n-1)]
-				x >>= shift
+				x >>= shift & 63
 			}
 		}
 		return
 	}
-	batch := int(batchSpecs[n].k)
+	spec := batchSpecs[n]
+	batch := int(spec.k)
 	for i := 0; i < len(out); {
 		var lo uint64
 		if fast {
 			lo = rand.Uint64()
+		} else if secure != nil {
+			lo = secure.next(1 + (len(out)-1-i)/batch)
 		} else {
 			lo = p.Uint64()
 		}
 		end := i + min(batch, len(out)-i)
-		prod := uint64(1)
-		for j := i; j < end; j++ {
+		j := i
+		for ; j < end-1; j += 2 {
+			hi, rest := bits.Mul64(lo, n)
+			out[j] = dictionary[hi]
+			hi, lo = bits.Mul64(rest, n)
+			out[j+1] = dictionary[hi]
+		}
+		if j < end {
 			var hi uint64
 			hi, lo = bits.Mul64(lo, n)
-			prod *= n
 			out[j] = dictionary[hi]
 		}
-		if lo >= prod || lo >= -prod%prod {
+		if spec.accept(lo, n, end-i) {
 			i = end
 		}
 	}
+}
+
+func (s batchSpec) accept(lo, n uint64, k int) bool {
+	if lo >= s.threshold {
+		return true
+	}
+	if k == int(s.k) {
+		return false
+	}
+	prod := uint64(1)
+	for range k {
+		prod *= n
+	}
+	return lo >= prod || lo >= -prod%prod
 }
 
 func skipPast(idx, lastIdx uint64) uint64 {
 	return uint64(int64(lastIdx-1-idx)>>63) & 1
 }
 
-func fillBatchedNoRepeat[S ~string | ~[]byte](out []byte, dictionary S, p provider) {
-	if len(out) == 0 {
-		return
-	}
-	n := uint64(len(dictionary))
-	if n == 1 {
-		out[0] = dictionary[0]
-		return
-	}
-	lastIdx := boundedFrom(p.Uint64(), n, p)
-	out[0] = dictionary[lastIdx]
-	if len(out) == 1 {
-		return
-	}
-	if n == 2 {
-		for i := 1; i < len(out); i++ {
-			lastIdx ^= 1
-			out[i] = dictionary[lastIdx]
+func alternate(out []byte, next byte) {
+	if len(out) > 1 {
+		out[1] = next
+		for n := 2; n < len(out); {
+			n += copy(out[n:], out[:n])
 		}
+	}
+}
+
+func fillBatchedNoRepeat[S ~string | ~[]byte](out []byte, dictionary S, p provider) {
+	n := uint64(len(dictionary))
+	spec := batchSpecs[n-1]
+	batch := int(spec.k)
+	secure := secureWordBuffer(p)
+	var first uint64
+	if secure != nil && n > 2 && len(out) > 1 {
+		first = secure.next(2 + (len(out)-2)/batch)
+	} else {
+		first = p.Uint64()
+	}
+	lastIdx := boundedFrom(first, n, p)
+	out[0] = dictionary[lastIdx]
+	if n == 2 {
+		alternate(out, dictionary[lastIdx^1])
 		return
 	}
 	n--
-	batch := int(batchSpecs[n].k)
 	_, fast := p.(fastProvider)
 	for i := 1; i < len(out); {
 		var lo uint64
 		if fast {
 			lo = rand.Uint64()
+		} else if secure != nil {
+			lo = secure.next(1 + (len(out)-1-i)/batch)
 		} else {
 			lo = p.Uint64()
 		}
 		end := i + min(batch, len(out)-i)
 		saved := lastIdx
-		prod := uint64(1)
 		for j := i; j < end; j++ {
 			var hi uint64
 			hi, lo = bits.Mul64(lo, n)
-			prod *= n
 			lastIdx = hi + skipPast(hi, lastIdx)
 			out[j] = dictionary[lastIdx]
 		}
-		if lo >= prod || lo >= -prod%prod {
+		if spec.accept(lo, n, end-i) {
 			i = end
 		} else {
 			lastIdx = saved
@@ -396,23 +448,36 @@ func cumulativeIndex(cumulative []uint64, rank uint64) int {
 	return low
 }
 
+func fillIndexed(out []byte, dictionary *[256]byte, offsets *[257]uint64, p provider) {
+	secure := secureWordBuffer(p)
+	total := offsets[256]
+	last := dictionary[uniformUint64n(total, p)]
+	out[0] = last
+	for i := 1; i < len(out); i++ {
+		start := offsets[last]
+		weight := offsets[int(last)+1] - start
+		var x uint64
+		if secure != nil {
+			x = secure.next(len(out) - i)
+		} else {
+			x = p.Uint64()
+		}
+		rank := boundedFrom(x, total-weight, p)
+		rank += weight * skipPast(rank, start)
+		last = dictionary[rank]
+		out[i] = last
+	}
+}
+
 func fillWeighted(out, dictionary []byte, cumulative []uint64, noAdjacent bool, p provider) {
 	total := cumulative[len(cumulative)-1]
-	if len(dictionary) == 1 {
-		for i := range out {
-			out[i] = dictionary[0]
-		}
-		return
-	}
 	last := cumulativeIndex(cumulative, uniformUint64n(total, p))
 	out[0] = dictionary[last]
 	if noAdjacent && len(dictionary) == 2 {
-		for i := 1; i < len(out); i++ {
-			last ^= 1
-			out[i] = dictionary[last]
-		}
+		alternate(out, dictionary[last^1])
 		return
 	}
+	secure := secureWordBuffer(p)
 	for i := 1; i < len(out); i++ {
 		var start, weight uint64
 		if noAdjacent {
@@ -421,7 +486,13 @@ func fillWeighted(out, dictionary []byte, cumulative []uint64, noAdjacent bool, 
 			}
 			weight = cumulative[last] - start
 		}
-		rank := uniformUint64n(total-weight, p)
+		var x uint64
+		if secure != nil {
+			x = secure.next(len(out) - i)
+		} else {
+			x = p.Uint64()
+		}
+		rank := boundedFrom(x, total-weight, p)
 		if noAdjacent && rank >= start {
 			rank += weight
 		}

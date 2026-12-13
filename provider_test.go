@@ -152,6 +152,43 @@ func TestConstructorBindsAllHandles(t *testing.T) {
 	}
 }
 
+func TestReadBoundaries(t *testing.T) {
+	for _, read := range []func([]byte) (int, error){randomizer.Read, randomizer.New().Read, randomizer.NewSecure().Read} {
+		for n := 0; n <= 65; n++ {
+			var storage [67]byte
+			storage[0], storage[n+1] = 1, 2
+			count, err := read(storage[1 : n+1])
+			if count != n || err != nil || storage[0] != 1 || storage[n+1] != 2 {
+				t.Fatalf("length %d: count %d, err %v, endpoints %d/%d", n, count, err, storage[0], storage[n+1])
+			}
+		}
+	}
+	for _, g := range []*randomizer.Generator{randomizer.New(), randomizer.NewSecure()} {
+		if x := g.Float32(); !(x >= 0) || !(x < 1) {
+			t.Fatalf("invalid float %g", x)
+		}
+	}
+}
+
+func TestSeededReadTails(t *testing.T) {
+	seed := [32]byte{17}
+	g := randomizer.NewSeeded(seed)
+	ref := randv2.NewChaCha8(seed)
+	for n := 0; n <= 65; n++ {
+		out := make([]byte, n)
+		if count, err := g.Read(out); count != n || err != nil {
+			t.Fatalf("length %d: %d, %v", n, count, err)
+		}
+		var want [72]byte
+		for i := 0; i < n; i += 8 {
+			binary.LittleEndian.PutUint64(want[i:], ref.Uint64())
+		}
+		if !bytes.Equal(out, want[:n]) || g.Uint[uint64]() != ref.Uint64() {
+			t.Fatalf("length %d: source word alignment lost", n)
+		}
+	}
+}
+
 func TestGeneratorZeroAndNil(t *testing.T) {
 	var zero randomizer.Generator
 	for _, g := range []*randomizer.Generator{nil, &zero, randomizer.New()} {
@@ -298,6 +335,7 @@ func TestFromReaderShortReadAndPanicUnlock(t *testing.T) {
 	}
 	for _, draw := range []func(){
 		func() { _ = g.Uint[uint64]() },
+		func() { _ = g.Float32() },
 		func() { g.FillUint(buf[:]) },
 		func() { g.Word.Append(buf[:0], randomizer.Base64URLAlphabet, len(buf)) },
 	} {

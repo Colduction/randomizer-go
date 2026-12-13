@@ -1,8 +1,19 @@
 package main
 
 import (
+	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"go/types"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"testing/iotest"
 )
 
 const fixture = `Registry,Assignment,Organization Name,Organization Address
@@ -40,11 +51,163 @@ func TestSelectOUIs(t *testing.T) {
 }
 
 func TestRender(t *testing.T) {
-	src, err := render([]entry{{oui: [3]byte{0x3c, 0x22, 0xfb}, vendor: "Apple", org: "Apple, Inc."}}, "u")
-	if err != nil {
+	entries := []entry{
+		{oui: [3]byte{0, 1, 0x0f}, vendor: "Example", org: "Example // R&D"},
+		{oui: [3]byte{0x3c, 0x22, 0xfb}, vendor: "Apple", org: "Apple, Inc."},
+		{oui: [3]byte{0xfc, 0xfe, 0xff}, vendor: "Unicode", org: "Caf\u00e9"},
+	}
+	for n := 0; n <= len(entries); n++ {
+		src, err := render(entries[:n], defaultURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fset := token.NewFileSet()
+		file, err := parser.ParseFile(fset, "oui_table.go", src, parser.ParseComments)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !ast.IsGenerated(file) || file.Name.Name != "randomizer" || len(file.Decls) != 1 || len(file.Comments) != n+2 {
+			t.Fatalf("invalid generated file:\n%s", src)
+		}
+		pkg, err := new(types.Config).Check("randomizer", fset, []*ast.File{file}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		table := pkg.Scope().Lookup("realOUIs")
+		if table == nil || !types.Identical(table.Type(), types.NewArray(types.NewArray(types.Typ[types.Byte], 3), int64(n))) {
+			t.Fatalf("unexpected table: %v", table)
+		}
+		const want = "{0x00, 0x01, 0x0f}, // Example (Example // R&D)\n" +
+			"\t{0x3c, 0x22, 0xfb}, // Apple (Apple, Inc.)\n" +
+			"\t{0xfc, 0xfe, 0xff}, // Unicode (Caf\u00e9)\n"
+		if n == len(entries) && !strings.Contains(string(src), want) {
+			t.Fatalf("unexpected rows:\n%s", src)
+		}
+	}
+}
+
+func TestRenderInvalidComments(t *testing.T) {
+	for _, bad := range []string{"\nvar injected = true", "\r", "\x00", "\xff", "\uFEFF"} {
+		if src, err := render(nil, bad); err == nil || src != nil {
+			t.Fatalf("accepted registry URL %q", bad)
+		}
+		for _, e := range []entry{{vendor: bad}, {org: bad}} {
+			if src, err := render([]entry{e}, defaultURL); err == nil || src != nil {
+				t.Fatalf("accepted entry %+v", e)
+			}
+		}
+	}
+}
+
+func TestRegistryErrors(t *testing.T) {
+	for _, assignment := range []string{"", "00112233", "00112", "GG1122"} {
+		if _, err := selectOUIs([][2]string{{assignment, "Apple"}}, []vendor{v("Apple", "Apple")}, 1); err == nil {
+			t.Fatalf("accepted %q", assignment)
+		}
+	}
+	output := filepath.Join(t.TempDir(), "table.go")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+	for _, limit := range []int{-1, 0, 1} {
+		err := run(output, server.URL, limit)
+		want := "per-vendor"
+		if limit > 0 {
+			want = "503"
+		}
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("limit %d: got %v, want %s", limit, err, want)
+		}
+	}
+	if _, err := os.Stat(output); !os.IsNotExist(err) {
+		t.Fatalf("unexpected output status: %v", err)
+	}
+}
+
+func TestRegistryRows(t *testing.T) {
+	for _, input := range []string{"", "invalid,header,columns"} {
+		if _, err := readRegistry(strings.NewReader(input)); err == nil {
+			t.Fatalf("accepted %q", input)
+		}
+	}
+	r := io.MultiReader(strings.NewReader(fixture), iotest.ErrReader(io.ErrUnexpectedEOF))
+	if _, err := readRegistry(r); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("truncated registry: %v", err)
+	}
+	rows, err := readRegistry(strings.NewReader(fixture + "MA-L, 000c29 ,VMware Inc.,unused\n"))
+	if err != nil || rows[len(rows)-1][0] != "000C29" {
+		t.Fatalf("normalized rows %v: %v", rows, err)
+	}
+}
+
+func TestRegistryDuplicateAssignments(t *testing.T) {
+	rows := [][2]string{{"000001", "A"}, {"000001", "A"}, {"000002", "A"}}
+	list := []vendor{v("A", "A")}
+	for _, limit := range []int{-1, 0} {
+		if _, err := selectOUIs(rows, list, limit); err == nil {
+			t.Fatalf("accepted %d assignments", limit)
+		}
+	}
+	entries, err := selectOUIs(rows, list, 2)
+	if err != nil || len(entries) != 2 || entries[1].oui[2] != 2 {
+		t.Fatalf("entries %v: %v", entries, err)
+	}
+	rows = append(rows, [2]string{"000001", "B"})
+	if _, err := selectOUIs(rows, append(list, v("B", "B")), 2); err == nil {
+		t.Fatal("accepted conflicting registry assignments")
+	}
+}
+
+func TestRunRegistry(t *testing.T) {
+	original := vendors
+	vendors = []vendor{v("Intel", "Intel Corporate")}
+	t.Cleanup(func() { vendors = original })
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.Contains(r.UserAgent(), "ouigen") {
+			http.Error(w, "missing user agent", http.StatusTeapot)
+			return
+		}
+		switch r.URL.Path {
+		case "/bad":
+			http.Error(w, "invalid", http.StatusOK)
+		case "/missing":
+			http.Error(w, "Registry,Assignment,Organization Name", http.StatusOK)
+		default:
+			if _, err := w.Write([]byte(fixture)); err != nil {
+				t.Error(err)
+			}
+		}
+	}))
+	defer server.Close()
+	output := filepath.Join(t.TempDir(), "table.go")
+	if err := run(output, server.URL, 1); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(src), "{0x3c, 0x22, 0xfb}, // Apple (Apple, Inc.)") {
-		t.Fatalf("unexpected output:\n%s", src)
+	src, err := os.ReadFile(output)
+	if err != nil || !strings.Contains(string(src), "{0x00, 0x1b, 0x21}") {
+		t.Fatalf("generated output %q: %v", src, err)
+	}
+	for _, url := range []string{":", "bad-scheme://registry", server.URL + "/missing", server.URL + "/bad"} {
+		if err := run(output, url, 1); err == nil {
+			t.Fatalf("accepted %q", url)
+		}
+	}
+	after, err := os.ReadFile(output)
+	if err != nil || string(src) != string(after) {
+		t.Fatalf("failed generation changed output: %v", err)
+	}
+}
+
+func BenchmarkRender(b *testing.B) {
+	entries := make([]entry, 280)
+	for i := range entries {
+		entries[i] = entry{oui: [3]byte{0x3c, byte(i >> 8), byte(i)}, vendor: "Apple", org: "Apple, Inc."}
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := render(entries, defaultURL); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

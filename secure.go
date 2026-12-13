@@ -6,15 +6,46 @@ import (
 	"unsafe"
 )
 
+const secureBufferSize = 1024
+
+type secureWords struct {
+	buf    [secureBufferSize]byte
+	unread int
+}
+
+func secureWordBuffer(p provider) *secureWords {
+	if _, ok := p.(cryptoProvider); ok {
+		return new(secureWords)
+	}
+	return nil
+}
+
+func (s *secureWords) next(remaining int) uint64 {
+	if s.unread == 0 {
+		s.unread = min(remaining, len(s.buf)/8) * 8
+		rand.Read(s.buf[len(s.buf)-s.unread:])
+	}
+	start := len(s.buf) - s.unread
+	s.unread -= 8
+	return binary.LittleEndian.Uint64(s.buf[start:])
+}
+
 func fillSecureIntegers[T Integers](dst []T) {
+	if len(dst) == 0 {
+		return
+	}
+	if out, ok := any(dst).([]byte); ok {
+		rand.Read(out)
+		return
+	}
 	var (
 		value T
-		buf   [256]byte
+		buf   [secureBufferSize]byte
 	)
 	width := int(unsafe.Sizeof(value))
 	for len(dst) > 0 {
 		count := min(len(dst), len(buf)/width)
-		_, _ = rand.Read(buf[:count*width])
+		rand.Read(buf[:count*width])
 		decodeIntegers(dst[:count], buf[:count*width])
 		dst = dst[count:]
 	}
@@ -45,12 +76,12 @@ func decodeIntegers[T Integers](dst []T, data []byte) {
 func fillSecureFloats[T ~float32 | ~float64](dst []T) {
 	var (
 		value T
-		buf   [256]byte
+		buf   [secureBufferSize]byte
 	)
 	width := int(unsafe.Sizeof(value))
 	for len(dst) > 0 {
 		count := min(len(dst), len(buf)/width)
-		_, _ = rand.Read(buf[:count*width])
+		rand.Read(buf[:count*width])
 		decodeFloats(dst[:count], buf[:count*width])
 		dst = dst[count:]
 	}

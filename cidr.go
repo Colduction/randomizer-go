@@ -1,7 +1,9 @@
 package randomizer
 
 import (
+	"crypto/rand"
 	"encoding/binary"
+	"math/bits"
 	"net"
 )
 
@@ -35,36 +37,56 @@ func prefixLen(kind CIDRKind, bits uint8) (uint8, int) {
 	}
 }
 
-func fillPrefix(ip []byte, kind CIDRKind, bits uint8, p provider) {
-	if kind == IPv6ULAPrefix {
-		x := p.Uint64()
-		clear(ip)
-		ip[0] = 0xfd
-		ip[1], ip[2], ip[3], ip[4], ip[5] = byte(x), byte(x>>8), byte(x>>16), byte(x>>24), byte(x>>32)
-		return
+func (g NetworkGenerator) addressWords() (uint64, uint64) {
+	switch g.provider.(type) {
+	case nil:
+		return fastProvider{}.Uint64(), fastProvider{}.Uint64()
+	case cryptoProvider:
+		var buf [16]byte
+		rand.Read(buf[:])
+		return binary.LittleEndian.Uint64(buf[:8]), binary.LittleEndian.Uint64(buf[8:])
 	}
-	fillRandomBytes(ip[:(int(bits)+7)/8], p)
-	maskHostBits(ip, bits)
+	s := openProvider(g.provider)
+	defer s.close()
+	return s.Uint64(), s.Uint64()
 }
 
-func maskHostBits(ip []byte, bits uint8) {
-	full := int(bits >> 3)
-	if rem := bits & 7; rem != 0 {
-		ip[full] &= 0xff << (8 - rem)
-		full++
+func ipv6Mask(length uint8) (uint64, uint64) {
+	return ^uint64(0) << (64 - min(length, 64)), ^uint64(0) << (128 - length)
+}
+
+func (g NetworkGenerator) fillPrefix(ip []byte, kind CIDRKind, length uint8) {
+	if length == 0 {
+		return
 	}
-	clear(ip[full:])
+	var x, y uint64
+	if length > 64 {
+		x, y = g.addressWords()
+	} else {
+		x = providerOrDefault(g.provider).Uint64()
+	}
+	hi := bits.ReverseBytes64(x)
+	if kind == IPv6ULAPrefix {
+		hi = 0xfd<<56 | hi>>8
+	}
+	hiMask, loMask := ipv6Mask(length)
+	hi &= hiMask
+	if len(ip) == net.IPv4len {
+		putIPv4(ip, uint32(hi>>32))
+		return
+	}
+	binary.BigEndian.PutUint64(ip, hi)
+	binary.BigEndian.PutUint64(ip[8:], bits.ReverseBytes64(y)&loMask)
 }
 
 func fillCIDRMask(mask []byte, bits uint8) {
-	clear(mask)
-	full := int(bits >> 3)
-	for i := range full {
-		mask[i] = 0xff
+	if len(mask) == net.IPv4len {
+		putIPv4(mask, ^uint32(0)<<(32-bits))
+		return
 	}
-	if rem := bits & 7; rem != 0 {
-		mask[full] = 0xff << (8 - rem)
-	}
+	hi, lo := ipv6Mask(bits)
+	binary.BigEndian.PutUint64(mask, hi)
+	binary.BigEndian.PutUint64(mask[8:], lo)
 }
 
 // CIDR returns a random network prefix selected by kind.
@@ -74,9 +96,7 @@ func (g NetworkGenerator) CIDR(kind CIDRKind, bits uint8) *net.IPNet {
 	buf := new(networkCIDR)
 	ip := buf.data[:n:n]
 	mask := buf.data[n : 2*n : 2*n]
-	s := openProvider(g.provider)
-	defer s.close()
-	fillPrefix(ip, kind, bits, s.provider)
+	g.fillPrefix(ip, kind, bits)
 	fillCIDRMask(mask, bits)
 	buf.ipNet.IP = net.IP(ip)
 	buf.ipNet.Mask = net.IPMask(mask)
@@ -89,15 +109,6 @@ func (g NetworkGenerator) CIDR(kind CIDRKind, bits uint8) *net.IPNet {
 // source addresses produce 4-byte IPv4 results. Network and broadcast addresses
 // remain eligible; every address in the prefix is equally likely.
 func (g NetworkGenerator) IPInCIDR(dst []byte, ipNet *net.IPNet) net.IP {
-	if g.provider == nil {
-		return randomIPInCIDR(dst, ipNet, fastProvider{})
-	}
-	s := openProvider(g.provider)
-	defer s.close()
-	return randomIPInCIDR(dst, ipNet, s.provider)
-}
-
-func randomIPInCIDR(dst []byte, ipNet *net.IPNet, p provider) net.IP {
 	if ipNet == nil {
 		return nil
 	}
@@ -126,39 +137,37 @@ func randomIPInCIDR(dst []byte, ipNet *net.IPNet, p provider) net.IP {
 		return nil
 	}
 	if ip4 := ipNet.IP.To4(); ip4 != nil {
-		base, maskBits := binary.BigEndian.Uint32(ip4), uint32(loMask)
-		var random uint32
-		if maskBits != ^uint32(0) {
-			random = uint32(p.Uint64())
-		}
+		host := g.hostIPv4(binary.BigEndian.Uint32(ip4), uint32(loMask))
 		b := fixedBytes(dst, net.IPv4len)
-		putIPv4(b, hostBits32(base, maskBits, random))
+		putIPv4(b, host)
 		return net.IP(b)
 	}
 	ip6 := ipNet.IP.To16()
 	if ip6 == nil || len(mask) != net.IPv6len {
 		return nil
 	}
-	hi, lo := binary.BigEndian.Uint64(ip6), binary.BigEndian.Uint64(ip6[8:])
-	var randomHi, randomLo uint64
-	if hiMask != ^uint64(0) || loMask != ^uint64(0) {
-		if hiMask != ^uint64(0) {
-			randomHi = p.Uint64()
-		}
-		if loMask != ^uint64(0) {
-			randomLo = p.Uint64()
-		}
-	}
 	b := fixedBytes(dst, net.IPv6len)
-	binary.BigEndian.PutUint64(b, hostBits64(hi, hiMask, randomHi))
-	binary.BigEndian.PutUint64(b[8:], hostBits64(lo, loMask, randomLo))
+	g.fillHostIPv6(b, ip6, hiMask, loMask)
 	return net.IP(b)
 }
 
-func hostBits32(base, mask, x uint32) uint32 {
+func (g NetworkGenerator) hostIPv4(base, mask uint32) uint32 {
+	if mask == ^uint32(0) {
+		return base
+	}
+	x := uint32(providerOrDefault(g.provider).Uint64())
 	return base&mask | x&^mask
 }
 
-func hostBits64(base, mask, x uint64) uint64 {
-	return base&mask | x&^mask
+func (g NetworkGenerator) fillHostIPv6(dst, ip []byte, hiMask, loMask uint64) {
+	hi, lo := binary.BigEndian.Uint64(ip), binary.BigEndian.Uint64(ip[8:])
+	if hiMask != ^uint64(0) {
+		x, y := g.addressWords()
+		hi, lo = hi&hiMask|x&^hiMask, y
+	} else if loMask != ^uint64(0) {
+		x := providerOrDefault(g.provider).Uint64()
+		lo = lo&loMask | x&^loMask
+	}
+	binary.BigEndian.PutUint64(dst, hi)
+	binary.BigEndian.PutUint64(dst[8:], lo)
 }

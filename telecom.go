@@ -40,20 +40,29 @@ const (
 	MEID
 )
 
-// TelecomOptions configures identifier generation through [Telecom]. Fields
-// left empty are generated randomly; an invalid field makes generation fail.
+// TelecomOptions configures identifier generation through [Telecom].
+// Only fields relevant to the selected kind are validated. An invalid field
+// makes generation fail before the destination is grown or changed.
 type TelecomOptions struct {
 	// TAC is the 8-digit Type Allocation Code for [IMEI] and [IMEISV].
+	//
+	// Default: a generated code using [TelecomOptions.Test] when empty.
 	TAC string
 
 	// SVN is the 2-digit software version for [IMEISV], other than 99.
+	//
+	// Default: a random value from 00 to 98 when empty.
 	SVN string
 
 	// IIN is the issuer identifier prefix for [ICCID]: 89 followed by 1 to 5
 	// further digits.
+	//
+	// Default: 89 followed by a randomly selected country code when empty.
 	IIN string
 
-	// Length is the total digit count for [ICCID]: 0 selects 19; 18 to 20 are accepted.
+	// Length is the total digit count for [ICCID], from 18 to 20.
+	//
+	// Default: 19 when zero.
 	Length int
 
 	// Test selects the GSMA test range for [IMEI] and [IMEISV] by using
@@ -86,7 +95,10 @@ func (t TelecomGenerator) String(kind TelecomKind, options TelecomOptions) strin
 
 // Append appends a random identifier selected by kind to dst and returns the
 // extended slice. It allocates only when dst lacks capacity and returns dst
-// unchanged when options are invalid.
+// unchanged without consuming randomness when options are invalid.
+// Generated reporting body identifiers and country codes are selected uniformly
+// from their respective tables. For each choice, all combinations of generated
+// serial and account digits are equally likely.
 func (t TelecomGenerator) Append(dst []byte, kind TelecomKind, options TelecomOptions) []byte {
 	if t.provider == nil {
 		return appendTelecom(dst, kind, &options, fastProvider{})
@@ -98,21 +110,6 @@ func (t TelecomGenerator) Append(dst []byte, kind TelecomKind, options TelecomOp
 
 func appendTelecom(dst []byte, kind TelecomKind, options *TelecomOptions, p provider) []byte {
 	switch kind {
-	case IMEISV:
-		if !isDigits(options.SVN, 2, 2) || options.SVN == "99" {
-			if options.SVN != "" {
-				return dst
-			}
-		}
-		out, ok := appendTAC(slices.Grow(dst, 16), options, p)
-		if !ok {
-			return dst
-		}
-		out = appendRandomDigits(out, 6, p)
-		if options.SVN != "" {
-			return append(out, options.SVN...)
-		}
-		return appendTwoDigits(out, byte(boundedFrom(p.Uint64(), 99, p)))
 	case ICCID:
 		length := options.Length
 		if length == 0 {
@@ -124,16 +121,11 @@ func appendTelecom(dst []byte, kind TelecomKind, options *TelecomOptions, p prov
 		if options.IIN != "" && (!isDigits(options.IIN, 3, 7) || options.IIN[0] != '8' || options.IIN[1] != '9') {
 			return dst
 		}
-		offset := len(dst)
-		out := slices.Grow(dst, length)
-		if options.IIN != "" {
-			out = append(out, options.IIN...)
-		} else {
-			out = append(out, '8', '9')
-			out = append(out, countryCodes[boundedFrom(p.Uint64(), uint64(len(countryCodes)), p)]...)
-		}
-		out = appendRandomDigits(out, offset+length-1-len(out), p)
-		return append(out, luhnCheckDigit(out[offset:]))
+		out := slices.Grow(dst, length)[:len(dst)+length]
+		payload := out[len(dst) : len(out)-1]
+		fillICCIDPayload(payload, options.IIN, p)
+		out[len(out)-1] = luhnCheckDigit(payload)
+		return out
 	case MEID:
 		x := boundedFrom(p.Uint64(), 0x60<<48, p)
 		out := slices.Grow(dst, 14)
@@ -144,29 +136,88 @@ func appendTelecom(dst []byte, kind TelecomKind, options *TelecomOptions, p prov
 		}
 		return out
 	default:
-		offset := len(dst)
-		out, ok := appendTAC(slices.Grow(dst, 15), options, p)
-		if !ok {
+		if options.TAC != "" && !isDigits(options.TAC, 8, 8) {
 			return dst
 		}
-		out = appendRandomDigits(out, 6, p)
-		return append(out, luhnCheckDigit(out[offset:]))
+		length := 15
+		if kind == IMEISV {
+			if options.SVN != "" && (!isDigits(options.SVN, 2, 2) || options.SVN == "99") {
+				return dst
+			}
+			length = 16
+		}
+		out := slices.Grow(dst, length)[:len(dst)+length]
+		id := out[len(dst):]
+		fillIMEIPayload(id[:14], options, p)
+		switch {
+		case kind != IMEISV:
+			id[14] = luhnCheckDigit(id[:14])
+		case options.SVN != "":
+			copy(id[14:], options.SVN)
+		default:
+			v := byte(boundedFrom(p.Uint64(), 99, p))
+			id[14], id[15] = '0'+v/10, '0'+v%10
+		}
+		return out
 	}
 }
 
-func appendTAC(dst []byte, options *TelecomOptions, p provider) ([]byte, bool) {
+const (
+	imeiPerBody           = 1_000_000_000_000
+	maxAccountsPerCountry = 10_000_000_000_000_000
+)
+
+func putIMEIRank(dst []byte, rank uint64) {
+	copy(dst[:2], reportingBodyIDs[rank/imeiPerBody][:2])
+	putDigits(dst[2:], rank)
+}
+
+func putICCIDRank(dst []byte, rank uint64) {
+	n := copy(dst, countryCodes[rank/maxAccountsPerCountry])
+	putDigits(dst[n:], rank)
+}
+
+func fillIMEIPayload(dst []byte, options *TelecomOptions, p provider) {
 	if options.TAC != "" {
-		if !isDigits(options.TAC, 8, 8) {
-			return dst, false
+		copy(dst[:8], options.TAC)
+		fillDigits(dst[8:], p)
+		return
+	}
+	switch p.(type) {
+	case fastProvider, cryptoProvider:
+		if options.Test {
+			dst[0], dst[1] = '0', '0'
+			fillDigits(dst[2:], p)
+			return
 		}
-		return append(dst, options.TAC...), true
+		rank := boundedFrom(p.Uint64(), uint64(len(reportingBodyIDs))*imeiPerBody, p)
+		putIMEIRank(dst, rank)
+	default:
+		rbi := "00"
+		if !options.Test {
+			rbi = reportingBodyIDs[boundedFrom(p.Uint64(), uint64(len(reportingBodyIDs)), p)]
+		}
+		dst[0], dst[1] = rbi[0], rbi[1]
+		fillDigits(dst[2:8], p)
+		fillDigits(dst[8:], p)
 	}
-	if options.Test {
-		dst = append(dst, '0', '0')
-	} else {
-		dst = append(dst, reportingBodyIDs[boundedFrom(p.Uint64(), uint64(len(reportingBodyIDs)), p)]...)
+}
+
+func fillICCIDPayload(dst []byte, iin string, p provider) {
+	if iin != "" {
+		n := copy(dst, iin)
+		fillDigits(dst[n:], p)
+		return
 	}
-	return appendRandomDigits(dst, 6, p), true
+	dst[0], dst[1] = '8', '9'
+	switch p.(type) {
+	case fastProvider, cryptoProvider:
+		rank := boundedFrom(p.Uint64(), uint64(len(countryCodes))*maxAccountsPerCountry, p)
+		putICCIDRank(dst[2:], rank)
+	default:
+		n := copy(dst[2:], countryCodes[boundedFrom(p.Uint64(), uint64(len(countryCodes)), p)])
+		fillDigits(dst[2+n:], p)
+	}
 }
 
 func isDigits(s string, minLen, maxLen int) bool {
@@ -181,42 +232,42 @@ func isDigits(s string, minLen, maxLen int) bool {
 	return true
 }
 
-func appendTwoDigits(dst []byte, v byte) []byte {
-	return append(dst, '0'+v/10, '0'+v%10)
+const digitPairs = "00010203040506070809" +
+	"10111213141516171819" + "20212223242526272829" +
+	"30313233343536373839" + "40414243444546474849" +
+	"50515253545556575859" + "60616263646566676869" +
+	"70717273747576777879" + "80818283848586878889" +
+	"90919293949596979899"
+
+func fillDigits(dst []byte, p provider) {
+	x := p.Uint64()
+	for x >= 18_000_000_000_000_000_000 {
+		x = p.Uint64()
+	}
+	putDigits(dst, x)
 }
 
-func appendRandomDigits(dst []byte, n int, p provider) []byte {
-	for n > 0 {
-		x := p.Uint64()
-		for x >= 18_000_000_000_000_000_000 {
-			x = p.Uint64()
-		}
-		x %= 1_000_000_000_000_000_000
-		take := min(n, 18)
-		offset := len(dst)
-		dst = append(dst, "000000000000000000"[:take]...)
-		for i := offset + take - 1; i >= offset; i-- {
-			dst[i] = '0' + byte(x%10)
-			x /= 10
-		}
-		n -= take
+func putDigits(dst []byte, x uint64) {
+	i := len(dst)
+	for ; i >= 2; i -= 2 {
+		j := 2 * (x % 100)
+		dst[i-2], dst[i-1] = digitPairs[j], digitPairs[j+1]
+		x /= 100
 	}
-	return dst
+	if i != 0 {
+		dst[0] = '0' + byte(x%10)
+	}
 }
 
 func luhnCheckDigit(payload []byte) byte {
-	sum := 0
-	double := true
-	for _, p := range slices.Backward(payload) {
-		v := int(p - '0')
-		if double {
-			v *= 2
-			if v > 9 {
-				v -= 9
-			}
-		}
-		sum += v
-		double = !double
+	doubled := [10]byte{0, 2, 4, 6, 8, 1, 3, 5, 7, 9}
+	var sum int
+	i := len(payload)
+	for ; i >= 2; i -= 2 {
+		sum += int(payload[i-2]-'0') + int(doubled[payload[i-1]-'0'])
+	}
+	if i != 0 {
+		sum += int(doubled[payload[0]-'0'])
 	}
 	return '0' + byte((10-sum%10)%10)
 }

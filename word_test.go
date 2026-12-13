@@ -662,6 +662,23 @@ func TestWordAppendAllocations(t *testing.T) {
 	}
 }
 
+func TestWordSecureBatches(t *testing.T) {
+	g := randomizer.NewSecure()
+	for _, mode := range []randomizer.WordMode{randomizer.IndependentSymbols, randomizer.NoAdjacentRepeats} {
+		w := g.Word.WithMode(mode)
+		for _, dictionary := range []string{"0123456789abcdef", "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "AABC", strings.Repeat("ABBC", 128)} {
+			allowed := makeAlphabet(dictionary)
+			var storage [1025]byte
+			for _, length := range []int{1, 31, 32, 33, 511, 512, 513, 1025} {
+				out := w.AppendCustom(storage[:0], dictionary, length)
+				if len(out) != length || !allInAlphabet(out, allowed) || mode == randomizer.NoAdjacentRepeats && hasAdjacentDuplicate(out) {
+					t.Fatalf("secure word mode=%d dictionary=%d length=%d invalid", mode, len(dictionary), length)
+				}
+			}
+		}
+	}
+}
+
 func FuzzWordCustom(f *testing.F) {
 	for _, dictionary := range [][]byte{nil, []byte("A"), []byte("AABC"), {0, 1, 2, 255}, []byte(strings.Repeat("A", 300) + "BC")} {
 		f.Add(dictionary, uint16(64), false)
@@ -728,5 +745,25 @@ func BenchmarkWordCustomNoAdjacent(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		benchWordString = w.Custom("AABCXYZ9", 256)
+	}
+}
+
+func BenchmarkWordDictionary(b *testing.B) {
+	mixed := make([]byte, 100000)
+	r := rand.New(rand.NewPCG(1, 2))
+	for i := range mixed {
+		mixed[i] = byte(r.Uint64())
+	}
+	for _, dictionary := range []string{"AABC", "AABCXYZ9", "abcdefghijklmnopqrstuvwxyz", strings.Repeat("AB", 256), string(mixed)} {
+		for _, mode := range []randomizer.WordMode{randomizer.IndependentSymbols, randomizer.NoAdjacentRepeats} {
+			b.Run(strconv.Itoa(len(dictionary))+"/"+strconv.Itoa(int(mode)), func(b *testing.B) {
+				w := randomizer.Word.WithMode(mode)
+				var storage [256]byte
+				b.ReportAllocs()
+				for b.Loop() {
+					benchWordBytes = w.AppendCustom(storage[:0], dictionary, len(storage))
+				}
+			})
+		}
 	}
 }

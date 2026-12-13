@@ -9,7 +9,7 @@ func assertMaskMatchesSize(t *testing.T, mask net.IPMask) {
 	t.Helper()
 	_, width := mask.Size()
 	want := width == 32 || width == 128
-	addresses := []net.IP{net.IPv4(10, 1, 2, 3), net.IP{10, 1, 2, 3}}
+	addresses := []net.IP{net.IPv4(10, 1, 2, 3), {10, 1, 2, 3}}
 	if len(mask) == net.IPv6len {
 		addresses = []net.IP{net.ParseIP("2001:db8::1234"), net.ParseIP("::ffff:10.1.2.3")}
 	}

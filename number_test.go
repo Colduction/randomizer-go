@@ -1,6 +1,8 @@
 package randomizer_test
 
 import (
+	"fmt"
+	"math"
 	"runtime"
 	"testing"
 
@@ -13,6 +15,38 @@ var (
 	benchF32    float32
 	benchF64    float64
 )
+
+func TestNumericPackageFills(t *testing.T) {
+	var signed [33]signedOctet
+	var unsigned [33]unsignedOctet
+	var floats [33]float64
+	left, right := randomizer.Int[signedOctet](), randomizer.Uint[unsignedOctet]()
+	signed[0], unsigned[0] = left, right
+	signed[32], unsigned[32] = 127, 255
+	randomizer.FillInt(signed[1:32])
+	randomizer.FillUint(unsigned[1:32])
+	randomizer.FillIntInterval(signed[1:32], 127, -128)
+	randomizer.FillUintInterval(unsigned[1:32], 255, 7)
+	randomizer.FillFloat64(floats[:])
+	if signed[0] != left || unsigned[0] != right || signed[32] != 127 || unsigned[32] != 255 {
+		t.Fatal("package fill changed neighboring storage")
+	}
+	for i := 1; i < 32; i++ {
+		if signed[i] == 127 || unsigned[i] < 7 || unsigned[i] == 255 {
+			t.Fatalf("out-of-range package fill at %d: signed=%d unsigned=%d", i, signed[i], unsigned[i])
+		}
+		if floats[i] < 0 || floats[i] >= 1 || math.IsNaN(floats[i]) {
+			t.Fatalf("package FillFloat64[%d] = %g", i, floats[i])
+		}
+	}
+	for low := -128; low <= 127; low++ {
+		for high := low + 1; high <= 127; high++ {
+			if got := int(randomizer.IntInterval(signedOctet(high), signedOctet(low))); got < low || got >= high {
+				t.Fatalf("IntInterval(%d, %d) = %d", high, low, got)
+			}
+		}
+	}
+}
 
 func TestNumberFloatRanges(t *testing.T) {
 	for range 10000 {
@@ -130,4 +164,43 @@ func BenchmarkNumberUintParallel(b *testing.B) {
 		}
 		runtime.KeepAlive(sink)
 	})
+}
+
+func BenchmarkFillUintInterval(b *testing.B) {
+	for _, source := range performanceSources[:3] {
+		b.Run(source.name, func(b *testing.B) {
+			g := source.new()
+			for _, span := range []uint64{2, 256, 257, 1<<32 + 1, 1<<63 + 1, math.MaxUint64} {
+				b.Run(fmt.Sprint(span), func(b *testing.B) {
+					var out [257]uint64
+					b.ReportAllocs()
+					for b.Loop() {
+						g.FillUintInterval(out[:], 0, span)
+					}
+					runtime.KeepAlive(out)
+				})
+			}
+		})
+	}
+}
+
+func TestGeneratorIntervalConsumption(t *testing.T) {
+	source := newSeqProvider(t, math.MaxUint64)
+	g := randomizer.FromSource(source)
+	if got := g.IntInterval(int64(math.MinInt64), math.MinInt64); got != math.MinInt64 {
+		t.Fatalf("constant signed interval = %d", got)
+	}
+	var dst [17]uint64
+	g.FillUintInterval(dst[:], math.MaxUint64, math.MaxUint64)
+	for _, x := range dst {
+		if x != math.MaxUint64 {
+			t.Fatalf("constant unsigned interval = %d", x)
+		}
+	}
+	if source.i != 0 {
+		t.Fatalf("constant intervals consumed %d words", source.i)
+	}
+	if got := g.UintInterval(uint64(math.MaxUint64), 0); got != math.MaxUint64-1 {
+		t.Fatalf("reversed unsigned interval = %d", got)
+	}
 }

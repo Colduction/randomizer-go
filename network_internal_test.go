@@ -3,6 +3,7 @@ package randomizer
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"math/bits"
 	"net"
 	"net/netip"
@@ -188,6 +189,32 @@ func TestTelecomJointMEIDChoices(t *testing.T) {
 			}
 			if got != string(want[:]) {
 				t.Fatalf("MEID choice %x/%x = %q, want %q", region, serial, got, want)
+			}
+		}
+	}
+}
+
+func TestTelecomJointDecimalChoices(t *testing.T) {
+	for index, code := range reportingBodyIDs {
+		for _, serial := range []uint64{0, 1, 123456789012, 999999999999} {
+			var dst [14]byte
+			rank := uint64(index)*1_000_000_000_000 + serial
+			putIMEIRank(dst[:], rank)
+			if want := fmt.Sprintf("%s%012d", code, serial); string(dst[:]) != want {
+				t.Fatalf("IMEI rank %d yields %q, want %q", rank, dst, want)
+			}
+		}
+	}
+	for index, code := range countryCodes {
+		for length := 18; length <= 20; length++ {
+			for _, serial := range []uint64{0, 1, 1234567890123456, 9999999999999999} {
+				dst := make([]byte, length-3)
+				rank := uint64(index)*10_000_000_000_000_000 + serial
+				putICCIDRank(dst, rank)
+				want := code + fmt.Sprintf("%016d", serial)[16-len(dst)+len(code):]
+				if string(dst) != want {
+					t.Fatalf("ICCID length %d rank %d yields %q, want %q", length, rank, dst, want)
+				}
 			}
 		}
 	}

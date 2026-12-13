@@ -3,6 +3,7 @@ package randomizer_test
 import (
 	"bytes"
 	"net"
+	"sync"
 	"testing"
 
 	"github.com/colduction/randomizer-go"
@@ -57,7 +58,6 @@ func TestNetworkHardwareOUI(t *testing.T) {
 			t.Fatalf("Hardware(HardwareMACRealOUI) = %x uses a Bluetooth inquiry LAP", real)
 		}
 	}
-
 }
 
 func TestNetworkHardwarePrefix(t *testing.T) {
@@ -127,7 +127,6 @@ func TestNetworkHardwareEUI64RealOUI(t *testing.T) {
 			t.Fatalf("Hardware(HardwareEUI64RealOUI) = %x uses an encapsulation extension", eui)
 		}
 	}
-
 }
 
 func TestNetworkHardwareEUI64FromMAC(t *testing.T) {
@@ -186,6 +185,26 @@ func TestNetworkHardwareBluetoothRejection(t *testing.T) {
 			t.Fatalf("Hardware(%d) = %x, want %x", tc.kind, got, tc.want)
 		}
 	}
+}
+
+func TestNetworkHardwareBluetoothOverlappingKeys(t *testing.T) {
+	var group sync.WaitGroup
+	for i := range 4 {
+		group.Go(func() {
+			g := randomizer.FromSource(fixedProvider(0x308194))
+			var key [16]byte
+			key[15] = byte(i)
+			want := g.Network.Hardware(nil, randomizer.HardwareBluetoothRPA, randomizer.HardwareOptions{IRK: key[:]})
+			for offset := 0; offset <= 10; offset++ {
+				buf := key
+				got := g.Network.Hardware(buf[offset:offset], randomizer.HardwareBluetoothRPA, randomizer.HardwareOptions{IRK: buf[:]})
+				if len(got) != 6 || !bytes.Equal(got, want) || &got[0] != &buf[offset] {
+					t.Errorf("overlap at %d: got %x, want %x", offset, got, want)
+				}
+			}
+		})
+	}
+	group.Wait()
 }
 
 func BenchmarkNetworkHardwareMAC(b *testing.B) {
