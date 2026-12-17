@@ -5,134 +5,136 @@
 [![Dependencies: none](https://img.shields.io/badge/dependencies-none-brightgreen)](./go.mod)
 [![GitHub License](https://img.shields.io/github/license/Colduction/randomizer-go)](./LICENSE)
 
-**randomizer-go** generates random numbers, words, network addresses, telecom identifiers, permutations, and weighted samples. It offers caller-owned buffers, isolated generator instances, reproducible seeds, and an explicit cryptographically secure mode.
+`randomizer` generates numbers, byte strings, network addresses, and telecom identifiers. It also shuffles slices and draws uniform or weighted samples. Use the package functions for fast draws, `NewSeeded` for reproducible tests, and `NewSecure` for secrets.
 
-Package helpers use Go's public `math/rand/v2` source. Sampling algorithms avoid range-reduction bias when their source supplies uniform random words. Use `NewSecure` for secrets; the fast and seeded modes are pseudorandom generators rather than promises of physical true randomness.
-
-## Features
-
-- **Numbers**: generic signed and unsigned integers, bounded intervals, floats in `[0, 1)`, and six bulk fill operations.
-- **Words**: independent symbols by default, weighted custom byte dictionaries, explicit no-adjacent-repeat mode, and append APIs.
-- **Sampling**: in-place shuffle, ordered samples without replacement, and reusable exact integer-weighted distributions.
-- **Network**: IPv4, IPv6, `netip` addresses and prefixes, hardware and Bluetooth identifiers, ports, VLANs, ASNs, VNI, flow labels, and MPLS labels.
-- **Telecom**: IMEI, IMEISV, ICCID, and MEID with format constraints and applicable check digits.
-- **Sources**: a fast package source, secure OS-backed generation, seeded ChaCha8, and direct constructors for custom sources and readers.
-
-See [PERFORMANCE.md](PERFORMANCE.md) for current benchmark results, CPU and memory profiles, and reproducible profiling commands.
+[Quick start](#quick-start) · [Numbers](#numbers) · [Words](#words) · [Sampling](#sampling) · [Network](#network) · [Telecom](#telecom) · [Benchmarks](PERFORMANCE.md)
 
 ## Installation
 
-```bash
+The package requires Go 1.27.5 or later and uses only the standard library.
+
+```sh
 go get github.com/colduction/randomizer-go@latest
 ```
 
-## Quick Start
+## Quick start
+
+This program rolls six dice and generates a test hostname and an IPv4 documentation address. Run it twice with the same seed to reproduce the results.
 
 ```go
 package main
 
 import (
-    "fmt"
+	"fmt"
 
-    "github.com/colduction/randomizer-go"
+	"github.com/colduction/randomizer-go"
 )
 
 func main() {
-    g := randomizer.New()
-    fmt.Println(g.Int[int64]())
-    fmt.Println(g.IntInterval(int64(1), int64(100)))
-    fmt.Println(g.Word.String(randomizer.AlphaNumericAlphabet, 24))
-    fmt.Println(g.Network.Addr(randomizer.IPv6Public))
-    fmt.Println(g.Telecom.String(randomizer.IMEI, randomizer.TelecomOptions{}))
+	r := randomizer.NewSeeded([32]byte{42})
+	var rolls [6]uint8
+	r.FillRange(rolls[:], 1, 7)
+	fmt.Println(rolls)
 
-    secure := randomizer.NewSecure()
-    fmt.Println(secure.Word.String(randomizer.Base64URLAlphabet, 32))
-
-    var raw [32]byte
-    _, _ = secure.Read(raw[:])
+	host := r.Word.String(randomizer.LowerAlphabet, 8) + ".example"
+	fmt.Println(host, r.Network.Addr(randomizer.IPv4Documentation))
 }
 ```
 
-## Choose a Generator
+## Choosing a source
 
-Choose the source once and use the generator's numeric methods and `Word`, `Network`, and `Telecom` fields.
+Each constructor below returns a `*randomizer.Rand`. Its numeric and sampling methods have package-level equivalents. The `Word`, `Network`, and `Telecom` fields use the same source as the receiver.
 
-| Purpose                                    | Constructor       |
-| ------------------------------------------ | ----------------- |
-| General random data                        | `New()`           |
-| Secret tokens and cryptographic randomness | `NewSecure()`     |
-| Reproducible ChaCha8 output                | `NewSeeded(seed)` |
+| Use                 | Constructor             | Source                                                                                                     |
+| ------------------- | ----------------------- | ---------------------------------------------------------------------------------------------------------- |
+| General use         | `NewFast()`             | The same [`math/rand/v2`](https://pkg.go.dev/math/rand/v2) source as the package functions                 |
+| Secrets             | `NewSecure()`           | [`crypto/rand`](https://pkg.go.dev/crypto/rand) with no fallback                                           |
+| Repeatable tests    | `NewSeeded(seed)`       | ChaCha8 initialized with all 32 seed bytes, including an all-zero seed                                     |
+| Custom random words | `New(src)`              | [`rand.Source`](https://pkg.go.dev/math/rand/v2#Source) with `Uint64() uint64`                             |
+| Custom bytes        | `NewFromReader(reader)` | [`io.Reader`](https://pkg.go.dev/io#Reader) with [`io.ReadFull`](https://pkg.go.dev/io#ReadFull) semantics |
+
+The zero value of `Rand` and methods on a nil `*Rand` use the fast source. Use a non-nil pointer to access fields. Equal seeds and the same sequence of calls reproduce results within one version. A different package version, call order, or batch size may change the sequence. Random values can repeat.
+
+### Standard library integration
+
+A `*randomizer.Rand` implements both `math/rand/v2.Source` and `io.Reader`. With `"math/rand/v2"` imported as `rand`, you can pass a PCG into `randomizer` and use the same stream for a standard normal draw.
 
 ```go
-fast := randomizer.New()
-secure := randomizer.NewSecure()
-seeded := randomizer.NewSeeded([32]byte{1, 2, 3})
+r := randomizer.New(rand.NewPCG(1, 2))
+normal := rand.New(r).NormFloat64()
+fmt.Println(normal, r.Range(-10, 11))
 
-n := seeded.Uint[uint64]()
-address := secure.Network.Addr(randomizer.IPv6Any)
-word := fast.Word.String(randomizer.HexLowerAlphabet, 16)
+var data [16]byte
+if _, err := r.Read(data[:]); err != nil {
+	panic(err)
+}
+fmt.Printf("%x\n", data)
 ```
 
-The zero `Generator` uses the fast package source. Package functions and the package `Word`, `Network`, and `Telecom` handles use that fixed source; constructing an instance does not change other callers. Share one generator when multiple callers need the same synchronized stream.
+`New(src)` consumes no words during construction. Reading bytes from a word source emits each word in little-endian order and discards any unused tail.
 
-Generators permit concurrent use. Keep generator fields unchanged while sharing a generator. Equal seeds and identical sequential calls reproduce results within one package version; concurrent scheduling and output sequences across versions are unspecified. A caller-supplied all-zero seed is used unchanged and is not a secure seed.
+`NewFromReader(reader).Read(dst)` requests exactly `len(dst)` bytes and returns the count and error. Other generation methods panic on a failed read and may leave partial output. If you pass a reader-backed generator to `New`, its `Uint64` method must supply a complete word even for a one-byte read and can panic on a short read.
+
+Both input constructors panic on a nil interface or a nil `*Rand`. Other typed nil sources and readers are invalid. Uniform sampling requires independent, uniform random words. A reader that stalls or a source that produces only rejected values can block progress.
+
+### Concurrent use
+
+Share a generator or its handles across goroutines with separate output storage. Keep the fields unchanged while sharing. Copies share the underlying stream. Wrap each mutable source or reader once, then use it only through the generator. Avoid callbacks from the source into the same generator, which can deadlock. A `Shuffle` swap callback runs outside the source lock.
 
 ## Numbers
 
-Package functions use the fast source; instance methods use the selected source.
+| Operation                        | Result                                                                                |
+| -------------------------------- | ------------------------------------------------------------------------------------- |
+| `Int()`, `Int32()`, `Int64()`    | Nonnegative `int`, `int32`, or `int64`                                                |
+| `Uint()`, `Uint32()`, `Uint64()` | Full range of the corresponding unsigned type                                         |
+| `Integer[T]()`                   | Full range of `T`, including negative values for signed integers                      |
+| `IntN(n)`, `N(n)`                | Uniform in `[0, n)`. `IntN` takes an `int` and `N` preserves the bound's integer type |
+| `Range(lo, hi)`                  | Uniform in `[lo, hi)` with reversed bounds swapped                                    |
+| `Float32()`, `Float64()`         | Uniform on a 24-bit or 53-bit grid in `[0, 1)`                                        |
+
+`Integers` includes signed and unsigned integers, `uintptr`, and named types with those underlying types. A generator's `Integer[uint32]()` uses the low half of one 64-bit draw. `Uint32()` takes the high half from a word source or four little-endian bytes from a reader.
 
 ```go
-n := randomizer.Int[int64]()
-u := randomizer.Uint[uint64]()
-bounded := randomizer.IntInterval(int64(-50), int64(50))
-ubounded := randomizer.UintInterval(uint64(1), uint64(1000))
-f32 := randomizer.Float32()
-f64 := randomizer.Float64()
+type Shard uint16
+fmt.Println(randomizer.IntN(10), randomizer.N(Shard(64)))
+fmt.Println(randomizer.Integer[int8](), randomizer.Range(-20, 21))
 ```
 
-Intervals are `[min, max)`. Reversed bounds are swapped; equal bounds return the bound without consuming randomness. Signed intervals support the full signed endpoint range. Floats occupy uniform 24-bit and 53-bit grids in `[0, 1)`.
+### Bulk fills
 
-Bounded draws use multiplication with rejection to avoid modulo bias, following [Lemire's nearly divisionless method](https://arxiv.org/abs/1805.10941).
-
-### Bulk Fills
-
-All six operations fill existing storage. Their package forms and generator methods have the same names. Built-in synchronized sources lock once per batch, rather than once per output.
+Fill existing storage to amortize source access. `Fill` uses the entire integer range, `FillN(dst, n)` draws from `[0, n)`, and `FillRange` uses the same half-open interval as `Range`. These calls can pack multiple results into a single draw.
 
 ```go
-g := randomizer.NewSeeded([32]byte{42})
-signed := make([]int64, 256)
-unsigned := make([]uint64, 256)
-floats32 := make([]float32, 256)
-floats64 := make([]float64, 256)
-
-g.FillInt(signed)
-g.FillUint(unsigned)
-g.FillIntInterval(signed, -50, 50)
-g.FillUintInterval(unsigned, 1, 1000)
-g.FillFloat32(floats32)
-g.FillFloat64(floats64)
+r := randomizer.NewFast()
+var ids [256]uint64
+var scores [256]int16
+var fractions [256]float64
+r.Fill(ids[:])
+r.FillN(scores[:128], 100)
+r.FillRange(scores[128:], -50, 51)
+r.FillFloat64(fractions[:])
+fmt.Println(ids[0], scores[0], scores[128], fractions[0])
 ```
 
-Empty buffers consume no random words. Equal interval bounds fill a constant. Bounded batches use [Brackett-Rozinsky and Lemire's batched ranged sampling](https://arxiv.org/abs/2408.06213); power-of-two ranges extract disjoint groups of bits.
+`FillFloat32` and `FillFloat64` use the same grids as the scalar functions. Equal range endpoints give a constant without consuming randomness. `N`, `IntN`, and `FillN` panic on a nonpositive bound, even for an empty fill. Valid empty fills consume no randomness. Bounded draws use [multiplication with rejection](https://arxiv.org/abs/1805.10941) and [batched range reduction](https://arxiv.org/abs/2408.06213) to avoid modulo bias.
 
 ## Words
 
-`IndependentSymbols` is the default: each byte is sampled with replacement. Repeated adjacent bytes are valid. `String` and `Bytes` allocate their output; `Append` reuses caller capacity. Lengths count bytes, and custom dictionaries are not interpreted as Unicode characters.
+Lengths count bytes. `String` returns a string, `Bytes` returns a new byte slice, and `Append` extends the caller's slice while preserving its prefix. Assign the returned slice because the buffer may grow.
 
 ```go
-s := randomizer.Word.String(randomizer.DecimalAlphabet, 12)
-b := randomizer.Word.Bytes(randomizer.Base64URLAlphabet, 32)
+r := randomizer.NewSecure()
+token := r.Word.String(randomizer.Base64URLAlphabet, 32)
+fmt.Println(len(token))
 
-buf := make([]byte, 0, 32)
-buf = randomizer.Word.Append(buf, randomizer.AlphaNumericAlphabet, 32)
-
-noRepeats := randomizer.Word.WithMode(randomizer.NoAdjacentRepeats)
-constrained := noRepeats.String(randomizer.AlphaNumericAlphabet, 32)
+buf := make([]byte, 0, 20)
+buf = append(buf, "id-"...)
+words := randomizer.Word.WithMode(randomizer.NoAdjacentRepeats)
+buf = words.Append(buf, randomizer.AlphaNumericAlphabet, 16)
+fmt.Println(string(buf))
 ```
 
-`WithMode` returns a copy without changing the original handle or its source. Unknown modes select `IndependentSymbols`; unknown alphabets select `DecimalAlphabet`.
-
-Built-in alphabets:
+`IndependentSymbols` draws each byte with replacement. `WithMode` returns a copy. `NoAdjacentRepeats` excludes the previous generated byte and ignores any existing destination prefix. Unknown modes select `IndependentSymbols` and unknown alphabets select `DecimalAlphabet`.
 
 | Constant               | Bytes                                    |
 | ---------------------- | ---------------------------------------- |
@@ -147,81 +149,90 @@ Built-in alphabets:
 | `Base32Alphabet`       | RFC 4648 base32 without padding          |
 | `Base64URLAlphabet`    | RFC 4648 URL-safe base64 without padding |
 
-Power-of-two alphabets extract independent bit groups. Other built-in alphabets use fixed-length multiplication batches with exact rejection. Under `NoAdjacentRepeats`, unique dictionaries sample the other positions directly; weighted dictionaries use cumulative weights with the preceding byte's entire weight removed.
+### Custom dictionaries
 
-### Custom Dictionaries
-
-Every dictionary position has equal weight, so duplicate bytes increase their probability.
+`Custom`, `CustomBytes`, and `AppendCustom` accept strings, byte slices, and named types based on either. They sample individual bytes, so a UTF-8 dictionary can produce invalid UTF-8. Byte dictionaries may overlap the destination. Sampling uses their original contents without retaining them.
 
 ```go
-s := randomizer.Word.Custom("AABCXYZ9", 16)
-s2 := randomizer.Word.CustomFromBytes([]byte("AABCXYZ9"), 16)
-b := randomizer.Word.CustomBytes([]byte("AABCXYZ9"), 16)
-b2 := randomizer.Word.CustomBytesFromString("AABCXYZ9", 16)
-
-dst := []byte("id:")
-dst = randomizer.Word.AppendCustom(dst, "AABCXYZ9", 16)
-dst = randomizer.Word.AppendCustomFromBytes(dst[:3], []byte("AABCXYZ9"), 16)
+type Alphabet []byte
+letters := Alphabet("AABC")
+words := randomizer.Word.WithMode(randomizer.NoAdjacentRepeats)
+fmt.Println(words.Custom(letters, 8))
+fmt.Println(string(words.CustomBytes("AABC", 8)))
+dst := words.AppendCustom([]byte("id-"), letters, 8)
+fmt.Println(string(dst))
 ```
 
-With `"AABC"`, independent draws give `A` probability `1/2` and `B` and `C` probability `1/4` each. Under `NoAdjacentRepeats`, the first byte uses those weights; after `A`, `B` and `C` are equally likely; after `B`, `A` has probability `2/3` and `C` has probability `1/3`. That mode intentionally introduces dependence. Its restriction applies within the newly generated segment, without considering the destination prefix.
+Each dictionary position has equal weight. In `"AABC"`, the first draw picks `A` with probability `1/2` and `B` or `C` with probability `1/4` each. With `NoAdjacentRepeats`, after `A` the next draw picks `B` or `C` equally. After `B`, the probabilities are `2/3` for `A` and `1/3` for `C`. Large dictionaries can use direct draws or cumulative weights over at most 256 distinct bytes.
 
-Nonpositive lengths and empty dictionaries return `""`, `nil`, or an unchanged append destination. Under `NoAdjacentRepeats`, requests longer than one byte also fail when the dictionary has only one distinct byte. Independent mode accepts constant dictionaries. Byte dictionaries are not retained; append destinations may overlap them, and sampling uses the original dictionary contents.
+For a generic method value, specify the dictionary type, as in `draw := randomizer.Word.Custom[string]`.
 
-## Shuffle and Samples Without Replacement
+An empty dictionary or nonpositive length returns `""`, `nil`, or the unchanged append destination. The same applies to a single distinct byte under `NoAdjacentRepeats` when more than one byte is requested. For a nil dictionary, use `words.Custom([]byte(nil), 8)` or `words.Custom[[]byte](nil, 8)` so Go can determine the type.
+
+## Sampling
+
+### Shuffling and sampling without replacement
 
 ```go
-g := randomizer.NewSeeded([32]byte{7})
-values := []string{"red", "green", "blue"}
-g.Shuffle(values)
+r := randomizer.NewSeeded([32]byte{7})
+colors := []string{"red", "green", "blue"}
+r.ShuffleSlice(colors)
+fmt.Println(colors, r.Perm(5))
 
 var selected [5]int
-if err := g.SampleIndices(selected[:], 1000000); err != nil {
-    panic(err)
+if err := r.SampleIndices(selected[:], 1_000_000); err != nil {
+	panic(err)
 }
+fmt.Println(selected)
 ```
 
-`Shuffle` uses an unbiased in-place Fisher-Yates permutation with no auxiliary allocation. Nil and singleton slices need no random words. `SampleIndices` fills the supplied slice with distinct indices in `[0, population)`. Its output is an ordered random sample, not a sorted list; every ordered sample has equal probability.
-
-For the fast, seeded, secure, and custom word sources, shuffle can use [batched Fisher-Yates choices](https://arxiv.org/abs/2408.06213) when the product of the bounds is at most `2^60`. Each batch is accepted before its swaps are applied. Readers use [Draper and Saad's randomness recycling](https://www.cs.cmu.edu/~fsaad/assets/papers/2026-DraperEtAl-SODA.pdf) to limit input consumption. All scratch state is local to the operation.
-
-A negative population or a destination longer than the population returns `ErrInvalidSample` without changing the destination or consuming randomness. Empty samples succeed. Full samples permute the destination in place; partial samples use at most storage proportional to the sample size, independent of the population. Partial samples of up to 16 indices use [Bentley and Floyd's ordered construction](https://doi.org/10.1145/30401.315746). Larger samples use a partial Fisher-Yates permutation. The implementation uses a contiguous pool when at least half the population is requested and a sparse table otherwise. Package-level `Shuffle` and `SampleIndices` use the fast source.
-
-## Weighted Sampling
+- `ShuffleSlice(values)` permutes one slice in place using constant extra space. Empty and one-element slices consume no randomness.
+- `Shuffle(n, swap)` follows the standard library callback signature. Use it to keep multiple slices aligned. Each callback runs after the draw releases its lock.
+- `Perm(n)` allocates a permutation of `[0, n)`. `Perm(0)` returns a non-nil empty slice. Negative sizes panic in `Perm` and `Shuffle`.
+- `SampleIndices(dst, population)` gives each ordered sample of distinct indices in `[0, population)` equal probability. A negative population or oversized sample returns `ErrInvalidSample` before changing the destination or drawing randomness.
 
 ```go
-choices, err := randomizer.NewWeighted([]uint64{1, 3, 0})
-if err != nil {
-    panic(err)
-}
-g := randomizer.NewSeeded([32]byte{9})
-index := choices.Index(g)
+names := []string{"red", "green", "blue"}
+codes := []int{1, 2, 3}
+randomizer.Shuffle(len(names), func(i, j int) {
+	names[i], names[j] = names[j], names[i]
+	codes[i], codes[j] = codes[j], codes[i]
+})
+fmt.Println(names, codes)
 ```
 
-The example chooses indices `0` and `1` with probabilities `1/4` and `3/4`; index `2` is never chosen. `NewWeighted` copies the distribution into an immutable integer alias table. Construction takes linear time and storage, and draws take expected constant time without allocating, following the [Walker-Vose alias method](https://doi.org/10.1109/32.92917) with integer thresholds and overflow-safe arithmetic.
+A full sample uses the destination for the permutation. Partial samples use space proportional to the sample size. Up to 16 indices use [ordered Floyd sampling](https://doi.org/10.1145/30401.315746). Larger partial samples use Fisher-Yates swaps with dense or sparse storage. `ShuffleSlice` batches compatible draws on word sources. On reader-backed streams it [recycles randomness](https://www.cs.cmu.edu/~fsaad/assets/papers/2026-DraperEtAl-SODA.pdf).
 
-When the outcome count times the total weight is at most `2^60`, a single accepted random word can supply both the column and the threshold. Wider distributions and reader-backed draws use separate bounded choices. A column with a deterministic outcome needs no separate threshold draw.
+### Weighted sampling
 
-Empty or all-zero weights return `ErrInvalidWeights`. A total exceeding `math.MaxUint64` returns `ErrWeightOverflow`; totals equal to that limit are supported, including when intermediate scaled weights need more than 64 bits. Individual zero weights are valid. `Index(nil)` uses the fast source, and a nil or zero-value `Weighted` returns `-1`. The table can be shared concurrently; callers must use separate destination storage for mutable sampling operations.
+Build an immutable [alias table](https://doi.org/10.1109/32.92917) once and share it across draws. The table stores integer thresholds and aliases together and does not retain the input. Construction takes linear time and space. A draw takes expected constant time without allocating.
+
+```go
+labels := []string{"red", "green", "blue"}
+weights, err := randomizer.NewWeighted([]uint64{1, 3, 0})
+if err != nil {
+	panic(err)
+}
+r := randomizer.NewSeeded([32]byte{9})
+fmt.Println(labels[weights.Index(r)])
+```
+
+This distribution selects red with probability `1/4` and green with probability `3/4`. A zero weight is never selected. `Index(nil)` uses the fast source, while a nil or zero-value `Weighted` returns `-1`.
+
+Empty or all-zero weights return `ErrInvalidWeights`. Totals through `math.MaxUint64` are supported. Larger totals return `ErrWeightOverflow`. When the number of outcomes times the total weight is at most `2^60`, one accepted word can supply the column and threshold. Reader-backed draws make separate choices. Deterministic columns need no separate threshold draw.
 
 ## Network
 
-Network APIs use small kind enums. Use `g.Network` to select an instance source; the examples below use the package fast source. Address slices reuse caller capacity, and the `netip` methods avoid output allocations. Bluetooth cipher creation and key changes can allocate.
+Use `randomizer.Network` for fast draws or `r.Network` for a chosen source. The `netip` methods return values without allocating. The slice-based methods write from the start of the destination and reuse sufficient capacity. Copy any result you need to keep before reusing its buffer.
 
 ### IP
 
 ```go
-ip4 := randomizer.Network.IP(nil, randomizer.IPv4Any)
-public4 := randomizer.Network.IP(nil, randomizer.IPv4Public)
-
-var ipBuf [16]byte
-ip6 := randomizer.Network.IP(ipBuf[:0], randomizer.IPv6Public)
-mc6 := randomizer.Network.IP(ipBuf[:0], randomizer.IPv6LinkLocalMulticast)
-
-addr := randomizer.Network.Addr(randomizer.IPv6UniqueLocal) // netip.Addr, zero allocations
+var buf [16]byte
+ip := randomizer.Network.IP(buf[:0], randomizer.IPv6Public)
+addr := randomizer.Network.Addr(randomizer.IPv4Documentation)
+fmt.Println(ip, addr)
 ```
-
-`IPKind` values:
 
 | Family         | Constants                                                                                                                                                                               |
 | -------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -229,72 +240,51 @@ addr := randomizer.Network.Addr(randomizer.IPv6UniqueLocal) // netip.Addr, zero 
 | IPv6 unicast   | `IPv6Any`, `IPv6Global`, `IPv6Public`, `IPv6LinkLocal`, `IPv6SiteLocal`, `IPv6UniqueLocal`, `IPv6Private`, `IPv6Documentation`                                                          |
 | IPv6 multicast | `IPv6InterfaceLocalMulticast`, `IPv6LinkLocalMulticast`, `IPv6RealmLocalMulticast`, `IPv6AdminLocalMulticast`, `IPv6SiteLocalMulticast`, `IPv6OrgLocalMulticast`, `IPv6GlobalMulticast` |
 
-Validity rules applied by the generators:
+- `IPv4Private` selects each of the three private blocks with equal probability. `IPv4Documentation` does the same for the three RFC 5737 blocks.
+- `IPv4LinkLocal` stays within `169.254.1.0`–`169.254.254.255`. `IPv4CGNAT` selects an address in `100.64.0.0/10`.
+- `IPv6LinkLocal` uses `fe80::/64` and a random interface identifier. `IPv6Private` is an alias for `IPv6UniqueLocal`. Multicast kinds set the transient flag and the requested scope.
+- `IPv4Public` excludes multicast and [IANA special-purpose IPv4 blocks](https://www.iana.org/assignments/iana-ipv4-special-registry). `IPv6Public` draws from `2000::/3`, excluding [special-purpose IPv6 blocks](https://www.iana.org/assignments/iana-ipv6-special-registry), subnet-router anycast and reserved anycast interface identifiers. Public addresses have no guarantee of assignment or routability.
+- Unknown kinds fall back to `IPv4Any` in `IP` and `Addr`.
 
-- `IPv4Public` excludes the special-purpose, private, documentation, multicast, and reserved ranges encoded in the package, following RFC 6890. It does not consult live routing tables.
-- `IPv4LinkLocal` stays within `169.254.1.0`–`169.254.254.255` (RFC 3927 reserves the first and last /24).
-- `IPv4Documentation` picks one of the three RFC 5737 blocks with equal probability; `IPv4CGNAT` is `100.64.0.0/10` (RFC 6598).
-- `IPv6LinkLocal` is a strict `fe80::/64` prefix with a random interface identifier (RFC 4291 §2.5.6).
-- `IPv6Public` is `2000::/3` minus the IANA IPv6 Special-Purpose Address Registry blocks (`2001::/23`, `2001:db8::/32`, `2002::/16`, `2620:4f:8000::/48`, `3fff::/20`, `5f00::/16`) and never uses the subnet-router or RFC 2526 reserved anycast interface identifiers.
-- IPv6 multicast kinds set the transient flag (`T = 1`), the form required for non-IANA groups, so the second byte is `0x1s` where `s` is the scope.
-
-`IPv6EUI64` builds a SLAAC-style address: a random prefix of the selected kind (`IPv6LinkLocal`, `IPv6Global`, `IPv6Public`, `IPv6UniqueLocal`, `IPv6SiteLocal`, or `IPv6Documentation`) with the RFC 4291 modified EUI-64 of a 6-byte MAC address or an 8-byte EUI-64.
+`IPv6EUI64` combines a prefix with an RFC 4291 modified EUI-64 derived from a 6-byte MAC address or an 8-byte EUI-64. It accepts `IPv6LinkLocal`, `IPv6Global`, `IPv6Public`, `IPv6UniqueLocal`, `IPv6SiteLocal`, and `IPv6Documentation`. Invalid kinds, lengths, and reserved interface identifiers for `IPv6Public` return nil without changing the destination.
 
 ```go
 mac := net.HardwareAddr{0x00, 0x1a, 0x2b, 0x3c, 0x4d, 0x5e}
-ll := randomizer.Network.IPv6EUI64(nil, randomizer.IPv6LinkLocal, mac) // fe80::21a:2bff:fe3c:4d5e
+fmt.Println(randomizer.Network.IPv6EUI64(nil, randomizer.IPv6LinkLocal, mac))
 ```
 
 ### Hardware
 
 ```go
-mac := randomizer.Network.Hardware(nil, randomizer.HardwareMAC, randomizer.HardwareOptions{Local: true})
-ouiMAC := randomizer.Network.Hardware(nil, randomizer.HardwareMACOUI, randomizer.HardwareOptions{OUI: [3]byte{0x3c, 0x22, 0xfb}})
-realOUI := randomizer.Network.Hardware(nil, randomizer.HardwareMACRealOUI, randomizer.HardwareOptions{})
-
-// IEEE MA-M (28-bit) assignment prefix.
-mam := randomizer.Network.Hardware(nil, randomizer.HardwareMACPrefix, randomizer.HardwareOptions{
-	Prefix: []byte{0x70, 0xb3, 0xd5, 0xa0}, PrefixBits: 28,
-})
-
-// IEEE 802c Structured Local Address Plan quadrants.
-aai := randomizer.Network.Hardware(nil, randomizer.HardwareMACAAI, randomizer.HardwareOptions{})
-eli := randomizer.Network.Hardware(nil, randomizer.HardwareMACELI, randomizer.HardwareOptions{CID: [3]byte{0x0a, 0x1b, 0x2c}})
-sai := randomizer.Network.Hardware(nil, randomizer.HardwareMACSAI, randomizer.HardwareOptions{})
-
-eui64 := randomizer.Network.Hardware(nil, randomizer.HardwareEUI64RealOUI, randomizer.HardwareOptions{})
-fromMAC := randomizer.Network.Hardware(nil, randomizer.HardwareEUI64FromMAC, randomizer.HardwareOptions{MAC: mac})
-iid := randomizer.Network.Hardware(nil, randomizer.HardwareModifiedEUI64FromMAC, randomizer.HardwareOptions{MAC: mac})
-
-// Bluetooth device addresses.
-irk := []byte("0123456789abcdef") // 16-byte Identity Resolving Key
-public := randomizer.Network.Hardware(nil, randomizer.HardwareBluetoothPublic, randomizer.HardwareOptions{})
-static := randomizer.Network.Hardware(nil, randomizer.HardwareBluetoothStatic, randomizer.HardwareOptions{})
-nrpa := randomizer.Network.Hardware(nil, randomizer.HardwareBluetoothNRPA, randomizer.HardwareOptions{})
-rpa := randomizer.Network.Hardware(nil, randomizer.HardwareBluetoothRPA, randomizer.HardwareOptions{IRK: irk})
+local := randomizer.HardwareOptions{Local: true}
+mac := randomizer.Network.Hardware(nil, randomizer.HardwareMAC, local)
+prefix := randomizer.HardwareOptions{
+	Prefix:     []byte{0x70, 0xb3, 0xd5, 0xa0},
+	PrefixBits: 28,
+}
+mam := randomizer.Network.Hardware(nil, randomizer.HardwareMACPrefix, prefix)
+fmt.Println(mac, mam)
 ```
 
-`HardwareKind` values:
+| Constant                       | Result                                                                                                                                    |
+| ------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| `HardwareMAC`                  | 6 random bytes with `Local` and `Multicast` setting the U/L and I/G bits                                                                  |
+| `HardwareMACOUI`               | `OUI` followed by 3 random bytes                                                                                                          |
+| `HardwareMACRealOUI`           | An IEEE-registered OUI of a well-known vendor and a random extension outside the Bluetooth inquiry LAP range                              |
+| `HardwareMACPrefix`            | The first `PrefixBits` (1–48) bits of `Prefix`, then random bits for MA-L, MA-M, MA-S, and CID assignments                                |
+| `HardwareMACAAI`               | IEEE 802c Administratively Assigned Identifier (local unicast, second hex digit `2`)                                                      |
+| `HardwareMACELI`               | IEEE 802c Extended Local Identifier from the 24-bit Company ID in `CID` (second hex digit `A`)                                            |
+| `HardwareMACSAI`               | IEEE 802c Standard Assigned Identifier (local unicast, second hex digit `E`)                                                              |
+| `HardwareEUI64`                | 8 random bytes with the U/L bit set and the I/G bit clear                                                                                 |
+| `HardwareEUI64RealOUI`         | An IEEE-registered OUI with a 40-bit extension outside the `ff:fe` and `ff:ff` encapsulation values                                       |
+| `HardwareEUI64FromMAC`         | The IEEE EUI-64 encapsulation of `MAC` with `ff fe` inserted after the OUI and U/L bit kept                                               |
+| `HardwareModifiedEUI64FromMAC` | The RFC 4291 modified EUI-64 of `MAC`, the IPv6 interface identifier form with the U/L bit inverted                                       |
+| `HardwareBluetoothPublic`      | Same as `HardwareMACRealOUI`                                                                                                              |
+| `HardwareBluetoothStatic`      | Static random address with top two bits `11`, 46 random bits that are neither all zero nor all one                                        |
+| `HardwareBluetoothNRPA`        | Non-resolvable private address with top two bits `00`, 46 random bits that are neither all zero nor all one                               |
+| `HardwareBluetoothRPA`         | Resolvable private address with 22-bit `prand` under top bits `01`, then `hash = ah(IRK, prand)` (AES-128) when `IRK` is set, else random |
 
-| Constant                       | Result                                                                                                                                |
-| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------- |
-| `HardwareMAC`                  | 6 random bytes; `Local` and `Multicast` set the U/L and I/G bits                                                                      |
-| `HardwareMACOUI`               | `OUI` followed by 3 random bytes                                                                                                      |
-| `HardwareMACRealOUI`           | An IEEE-registered OUI of a well-known vendor and a random extension outside the Bluetooth inquiry LAP range                          |
-| `HardwareMACPrefix`            | The first `PrefixBits` (1–48) bits of `Prefix`, then random bits; covers MA-L, MA-M, MA-S, and CID assignments                        |
-| `HardwareMACAAI`               | IEEE 802c Administratively Assigned Identifier (local unicast, second hex digit `2`)                                                  |
-| `HardwareMACELI`               | IEEE 802c Extended Local Identifier from the 24-bit Company ID in `CID` (second hex digit `A`); `nil` unless `CID` has that form      |
-| `HardwareMACSAI`               | IEEE 802c Standard Assigned Identifier (local unicast, second hex digit `E`)                                                          |
-| `HardwareEUI64`                | 8 random bytes with the U/L bit set and the I/G bit clear                                                                             |
-| `HardwareEUI64RealOUI`         | An IEEE-registered OUI with a 40-bit extension outside the `ff:fe` and `ff:ff` encapsulation values                                   |
-| `HardwareEUI64FromMAC`         | The IEEE EUI-64 encapsulation of `MAC`: OUI, `ff fe`, extension, U/L bit kept                                                         |
-| `HardwareModifiedEUI64FromMAC` | The RFC 4291 modified EUI-64 of `MAC`, the IPv6 interface identifier form with the U/L bit inverted                                   |
-| `HardwareBluetoothPublic`      | Same as `HardwareMACRealOUI`                                                                                                          |
-| `HardwareBluetoothStatic`      | Static random address: top two bits `11`, 46 random bits that are neither all zero nor all one                                        |
-| `HardwareBluetoothNRPA`        | Non-resolvable private address: top two bits `00`, 46 random bits that are neither all zero nor all one                               |
-| `HardwareBluetoothRPA`         | Resolvable private address: 22-bit `prand` under top bits `01`, then `hash = ah(IRK, prand)` (AES-128) when `IRK` is set, else random |
-
-Bluetooth addresses are returned most-significant byte first, the order used in `XX:XX:XX:XX:XX:XX` notation. Resolvable private addresses with an `IRK` are computed with `crypto/aes`; the cipher for the most recent key is cached, and steady-state calls reuse cipher and scratch storage.
+Invalid options return nil without changing the destination. Source slices may overlap it. Bluetooth addresses use most-significant byte first. A non-nil `IRK` must be exactly 16 bytes. The package caches the AES cipher for the most recent key. Changing keys can allocate.
 
 ### Values
 
@@ -302,14 +292,10 @@ Bluetooth addresses are returned most-significant byte first, the order used in 
 port := randomizer.Network.Value(randomizer.RegisteredPort)
 vlan := randomizer.Network.Value(randomizer.VLANIDUnreserved)
 asn := randomizer.Network.Value(randomizer.ASNPublic)
-private := randomizer.Network.Value(randomizer.ASNPrivate16)
-vni := randomizer.Network.Value(randomizer.VNI)
-flow := randomizer.Network.Value(randomizer.FlowLabel)
-mpls := randomizer.Network.Value(randomizer.MPLSLabelUnreserved)
-iid := randomizer.Network.Value(randomizer.IPv6InterfaceID)
+fmt.Println(port, vlan, asn)
 ```
 
-`ValueKind` values:
+`Value` returns a `uint64`. Unknown kinds select `AnyPort`.
 
 | Constant              | Range                                                                                                                               |
 | --------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
@@ -320,7 +306,7 @@ iid := randomizer.Network.Value(randomizer.IPv6InterfaceID)
 | `VLANID`              | `[0, 4095]`                                                                                                                         |
 | `VLANIDUnreserved`    | `[1, 4094]` (802.1Q reserves 0 and 4095)                                                                                            |
 | `ASN`                 | `[0, 4294967295]`                                                                                                                   |
-| `ASNPublic`           | Assignable 32-bit ASN: excludes 0, 23456, 64496–131071, and 4200000000–4294967295 (RFC 5398, 6793, 6996, 7300, 7607, IANA reserved) |
+| `ASNPublic`           | Assignable 32-bit ASN excluding 0, 23456, 64496–131071, and 4200000000–4294967295 (RFC 5398, 6793, 6996, 7300, 7607, IANA reserved) |
 | `ASNPublic16`         | `[1, 64495]` other than 23456                                                                                                       |
 | `ASNPrivate16`        | `[64512, 65534]` (RFC 6996)                                                                                                         |
 | `ASNPrivate32`        | `[4200000000, 4294967294]` (RFC 6996)                                                                                               |
@@ -330,68 +316,44 @@ iid := randomizer.Network.Value(randomizer.IPv6InterfaceID)
 | `MPLSLabelUnreserved` | `[16, 1048575]` (RFC 7274 special-purpose labels 0–15 excluded)                                                                     |
 | `IPv6InterfaceID`     | 64-bit interface identifier with U/L and I/G bits clear                                                                             |
 
-### CIDR and Hosts
+### CIDR and hosts
 
 ```go
-net4 := randomizer.Network.CIDR(randomizer.IPv4CIDR, 24)
-net6 := randomizer.Network.CIDR(randomizer.IPv6CIDR, 48)
-ula := randomizer.Network.CIDR(randomizer.IPv6ULAPrefix, 0)
-
-host4 := randomizer.Network.IPInCIDR(nil, net4)
-
-var hostBuf [16]byte
-host6 := randomizer.Network.IPInCIDR(hostBuf[:0], net6)
-
-// netip equivalents, zero allocations.
 prefix := randomizer.Network.Prefix(randomizer.IPv6CIDR, 56)
 host := randomizer.Network.AddrIn(prefix)
+fmt.Println(prefix, prefix.Contains(host))
+
+network := randomizer.Network.CIDR(randomizer.IPv4CIDR, 24)
+var buf [4]byte
+ip := randomizer.Network.IPInCIDR(buf[:0], network)
+fmt.Println(network, network.Contains(ip))
 ```
 
-`CIDR` and `Prefix` clamp IPv4 prefix lengths to `[0, 32]` and IPv6 prefix lengths to `[0, 128]`. `IPv6ULAPrefix` always returns a random RFC 4193 `fd00::/8` `/48` prefix. `IPInCIDR` and `AddrIn` draw host bits uniformly even when the network address carries host bits; `AddrIn` returns the zero `netip.Addr` for an invalid prefix.
+`Prefix` and `CIDR` clamp IPv4 prefix lengths to `[0, 32]` and IPv6 lengths to `[0, 128]`. `IPv6ULAPrefix` always returns an RFC 4193 `/48` in `fd00::/8`. `AddrIn` and `IPInCIDR` sample uniformly over the entire prefix, including network and broadcast addresses, even if the input has host bits set.
+
+An invalid prefix yields the zero `netip.Addr`. `IPInCIDR` returns nil for a nil network, invalid address, or noncontiguous mask. It permits overlapping source and destination storage and returns four bytes for IPv4-mapped sources.
 
 ## Telecom
 
-`Telecom.String` allocates; `Telecom.Append` writes into caller-owned capacity. Use `g.Telecom` for an instance source. Invalid options make `String` return `""` and `Append` return `dst` unchanged.
+`Telecom.String` returns a new string. `Telecom.Append` extends a caller-owned slice. Only options relevant to the requested kind are validated. Invalid options return `""` or the unchanged destination without consuming randomness.
 
 ```go
-imei := randomizer.Telecom.String(randomizer.IMEI, randomizer.TelecomOptions{})
-withTAC := randomizer.Telecom.String(randomizer.IMEI, randomizer.TelecomOptions{TAC: "35123456"})
-test := randomizer.Telecom.String(randomizer.IMEI, randomizer.TelecomOptions{Test: true})
-imeisv := randomizer.Telecom.String(randomizer.IMEISV, randomizer.TelecomOptions{SVN: "07"})
-iccid := randomizer.Telecom.String(randomizer.ICCID, randomizer.TelecomOptions{IIN: "8901", Length: 20})
-meid := randomizer.Telecom.String(randomizer.MEID, randomizer.TelecomOptions{})
+test := randomizer.TelecomOptions{Test: true}
+imei := randomizer.Telecom.String(randomizer.IMEI, test)
+card := randomizer.TelecomOptions{IIN: "8901", Length: 20}
+var buf [20]byte
+iccid := randomizer.Telecom.Append(buf[:0], randomizer.ICCID, card)
+fmt.Println(imei, string(iccid))
 ```
 
-| Kind     | Result                                                                                                                               |
-| -------- | ------------------------------------------------------------------------------------------------------------------------------------ |
-| `IMEI`   | 15 digits: 8-digit TAC (a GSMA TS.06 Reporting Body Identifier, or `00` with `Test`), 6-digit serial, Luhn check digit               |
-| `IMEISV` | 16 digits: the 14 IMEI digits and a 2-digit software version in `[00, 98]` (3GPP TS 23.003 reserves 99)                              |
-| `ICCID`  | ITU-T E.118: `89`, an assigned E.164 country code (or `IIN`), account digits, Luhn check digit; 19 digits by default, `Length` 18–20 |
-| `MEID`   | 14 uppercase hexadecimal digits with a regional code in `[A0, FF]`                                                                   |
+| Kind     | Result                                                                                                                       |
+| -------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `IMEI`   | An 8-digit TAC, 6-digit serial and Luhn check digit                                                                          |
+| `IMEISV` | The first 14 IMEI digits followed by a 2-digit software version from `00` to `98`                                            |
+| `ICCID`  | `89`, a country code and account digits, followed by a Luhn check digit. The default length is 19 and `Length` accepts 18–20 |
+| `MEID`   | 14 uppercase hexadecimal digits with a regional code in `[A0, FF]`                                                           |
 
-## Custom Sources and Readers
-
-Custom inputs produce a generator directly:
-
-```go
-import "math/rand/v2"
-
-custom := randomizer.FromSource(rand.NewPCG(1, 2))
-reader := randomizer.FromReader(rand.NewChaCha8([32]byte{4}))
-
-value := custom.Uint[uint64]()
-word := reader.Word.String(randomizer.AlphaNumericAlphabet, 24)
-```
-
-`FromSource` accepts the standard [`math/rand/v2.Source`](https://pkg.go.dev/math/rand/v2#Source) interface, so a custom source needs only `Uint64() uint64`. It consumes that source's actual stream. `FromReader` accepts an `io.Reader` and uses [`io.ReadFull`](https://pkg.go.dev/io#ReadFull) semantics. Both constructors return `*Generator` and synchronize mutable input, holding one lock for each bulk operation.
-
-Wrap each mutable input once, then share the resulting generator or its handles. Callers must relinquish unsynchronized access to the input. Independently wrapping the same unsafe source or reader creates independent locks and is unsupported.
-
-A nil interface passed to either constructor panics immediately. Typed-nil inputs are invalid and may panic when used. Only `New()` and zero-value generators select the fast default without an explicit input.
-
-`New()` and package helpers use public [`math/rand/v2`](https://pkg.go.dev/math/rand/v2) functions. `NewSeeded` initializes synchronized ChaCha8 from all 32 supplied seed bytes. `NewSecure` uses [`crypto/rand`](https://pkg.go.dev/crypto/rand) directly and never falls back to a weaker source. Use `NewSecure` for security-sensitive output. Bulk secure operations can read randomness in chunks of up to 1 KiB into operation-local storage. Filling a byte slice directly does not require that scratch buffer.
-
-`Generator.Read` returns the number of bytes filled and any full-read error, and may leave partial output. Scalar and structured generation panic when the reader cannot supply a word. Bulk fills and append operations may already have written part of their destination when a source panics.
+A supplied `TAC` overrides `Test`, which otherwise selects the `00` test prefix. A fixed `SVN` must contain two digits and cannot be `99`. A supplied `IIN` replaces the generated ICCID prefix and must start with `89` followed by one to five more digits. These identifiers follow format rules and can repeat.
 
 ## OUI Table
 
@@ -403,21 +365,17 @@ go generate ./...
 
 The generator in `internal/ouigen` downloads the [IEEE MA-L registry](https://standards-oui.ieee.org/oui/oui.csv), keeps up to three distinct universal unicast assignments per allowlisted vendor in ascending order, and rejects missing vendors or conflicting selected assignments.
 
-## Thread Safety
-
-Package generation and all generator constructors support concurrent calls. Share a generator without replacing its exported handles, and give concurrent writes separate destination storage. `FromSource` and `FromReader` serialize wrapped mutable state. Wrap each unsafe input once and share that generator. Weighted tables are immutable after construction. No call changes another generator's selected source.
-
 ## References
 
 - Daniel Lemire, [Fast Random Integer Generation in an Interval](https://arxiv.org/abs/1805.10941), ACM TOMACS 29(1), 2019.
-- Nevin Brackett-Rozinsky and Daniel Lemire, [Batched Ranged Random Integer Generation](https://arxiv.org/abs/2408.06213), Software: Practice and Experience 55(1), 2025; first published online in 2024.
+- Nevin Brackett-Rozinsky and Daniel Lemire, [Batched Ranged Random Integer Generation](https://arxiv.org/abs/2408.06213), Software: Practice and Experience 55(1), 2025.
 - Jon Bentley and Bob Floyd, [A Sample of Brilliance](https://doi.org/10.1145/30401.315746), Communications of the ACM 30(9), 1987.
 - Michael D. Vose, [A Linear Algorithm for Generating Random Numbers with a Given Distribution](https://doi.org/10.1109/32.92917), IEEE Transactions on Software Engineering 17(9), 1991.
 - Thomas L. Draper and Feras A. Saad, [Efficient Online Random Sampling via Randomness Recycling](https://www.cs.cmu.edu/~fsaad/assets/papers/2026-DraperEtAl-SODA.pdf), SODA 2026.
 - Russ Cox and Filippo Valsorda, [Secure Randomness in Go 1.22](https://go.dev/blog/chacha8rand), and the [C2SP ChaCha8Rand specification](https://c2sp.org/chacha8rand).
-- IEEE Std 802c-2017; RFC 8948, 4291, and 9542; Bluetooth Core Specification device-address and `ah` sections.
-- RFC 6890, 5737, 6598, 3927, and 2526; RFC 7274; RFC 5398, 6793, 6996, 7300, and 7607; IANA special-purpose registries.
-- GSMA TS.06, 3GPP TS 23.003, ITU-T E.118, and 3GPP2 S.R0048 for telecom formats.
+- IEEE Std 802c-2017, RFCs 8948, 4291 and 9542, and the Bluetooth Core Specification device-address and `ah` sections.
+- RFCs 6890, 5737, 6598, 3927, 2526, 7274, 5398, 6793, 6996, 7300, and 7607 and the IANA special-purpose registries.
+- [GSMA TS.06](https://imeidb.gsma.com/imei/resources/documents/TS.06%20v26.0.pdf#page=31), [3GPP TS 23.003](https://www.etsi.org/deliver/etsi_ts/123000_123099/123003/15.11.00_60/ts_123003v151100p.pdf#page=39), [ITU-T E.118](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-E.118-199607-S%21%21PDF-E&lang=e&type=items#page=6), and 3GPP2 S.R0048 for telecom formats.
 
 ## License
 

@@ -1,6 +1,8 @@
 package randomizer_test
 
 import (
+	"bytes"
+	"io"
 	"net"
 	"net/netip"
 	"testing"
@@ -12,6 +14,93 @@ func TestNetworkIPKindValues(t *testing.T) {
 	if randomizer.IPv6InterfaceLocalMulticast != 11 || randomizer.IPv6GlobalMulticast != 16 ||
 		randomizer.IPv6Private != randomizer.IPv6UniqueLocal || randomizer.IPv4Loopback != 17 {
 		t.Fatal("IPKind constants changed value")
+	}
+}
+
+func TestNetworkIPReader(t *testing.T) {
+	raw := []byte{0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0x98, 0x76, 0x54, 0x32, 0x10, 0xfe, 0xdc, 0xba}
+	const suffix = ":ef01:2345:6789:9876:5432:10fe:dcba"
+	addresses := map[randomizer.IPKind]string{
+		randomizer.IPv4Any:                     "1.239.205.171",
+		randomizer.IPv4Private:                 "172.28.53.207",
+		randomizer.IPv4LinkLocal:               "169.254.171.205",
+		randomizer.IPv4Multicast:               "235.205.239.1",
+		randomizer.IPv4Public:                  "1.239.205.171",
+		randomizer.IPv4Loopback:                "127.239.205.171",
+		randomizer.IPv4CGNAT:                   "100.107.205.239",
+		randomizer.IPv4Documentation:           "198.51.100.156",
+		randomizer.IPv6Any:                     "abcd" + suffix,
+		randomizer.IPv6Global:                  "2bcd" + suffix,
+		randomizer.IPv6LinkLocal:               "fe80::abcd:ef01:2345:6789",
+		randomizer.IPv6SiteLocal:               "fecd" + suffix,
+		randomizer.IPv6UniqueLocal:             "fdcd" + suffix,
+		randomizer.IPv6Documentation:           "2001:db8:2345:6789:9876:5432:10fe:dcba",
+		randomizer.IPv6Public:                  "2967:4523:1ef:cdab:badc:fe10:3254:7698",
+		randomizer.IPv6InterfaceLocalMulticast: "ff11" + suffix,
+		randomizer.IPv6LinkLocalMulticast:      "ff12" + suffix,
+		randomizer.IPv6RealmLocalMulticast:     "ff13" + suffix,
+		randomizer.IPv6AdminLocalMulticast:     "ff14" + suffix,
+		randomizer.IPv6SiteLocalMulticast:      "ff15" + suffix,
+		randomizer.IPv6OrgLocalMulticast:       "ff18" + suffix,
+		randomizer.IPv6GlobalMulticast:         "ff1e" + suffix,
+	}
+	r := bytes.NewReader(raw)
+	g := randomizer.NewFromReader(r)
+	for i := range 256 {
+		kind := randomizer.IPKind(i)
+		address, ok := addresses[kind]
+		if !ok {
+			address = addresses[randomizer.IPv4Any]
+		}
+		want := netip.MustParseAddr(address)
+		var remaining int
+		if want.Is4() || kind == randomizer.IPv6LinkLocal {
+			remaining = 8
+		}
+		r.Reset(raw)
+		if got := g.Network.Addr(kind); got != want || r.Len() != remaining {
+			t.Fatalf("Addr(%d) = %v, %d unread bytes, want %v and %d", kind, got, r.Len(), want, remaining)
+		}
+		n := want.BitLen() / 8
+		for _, capacity := range []int{0, n - 1, n, n + 1} {
+			r.Reset(raw)
+			buf := bytes.Repeat([]byte{0xa5}, n+1)
+			got := g.Network.IP(buf[:0:capacity], kind)
+			if !bytes.Equal(got, want.AsSlice()) || r.Len() != remaining || (&got[0] == &buf[0]) != (capacity >= n) || buf[n] != 0xa5 {
+				t.Fatalf("IP(%d) capacity %d = %v, %d unread bytes, want %v and %d", kind, capacity, got, r.Len(), want, remaining)
+			}
+		}
+	}
+}
+
+func TestNetworkIPShortReader(t *testing.T) {
+	raw := []byte("0123456789abcdef")
+	r := bytes.NewReader(raw)
+	g := randomizer.NewFromReader(r)
+	for size := range len(raw) {
+		r.Reset(raw[:size])
+		var dst [16]byte
+		want := io.ErrUnexpectedEOF
+		if size%8 == 0 {
+			want = io.EOF
+		}
+		func() {
+			defer func() {
+				if got := recover(); got != want {
+					t.Fatalf("read %d bytes, panic = %v, want %v", size, got, want)
+				}
+			}()
+			g.Network.IP(dst[:0], randomizer.IPv6Any)
+		}()
+		var partial [16]byte
+		copy(partial[:], raw[:size/8*8])
+		if dst != partial {
+			t.Fatalf("read %d bytes, partial output = %x, want %x", size, dst, partial)
+		}
+	}
+	r.Reset(raw)
+	if got := g.Network.IP(nil, randomizer.IPv6Any); !bytes.Equal(got, raw) {
+		t.Fatalf("read after panic = %x, want %x", []byte(got), raw)
 	}
 }
 
@@ -259,11 +348,11 @@ func BenchmarkNetworkIPv6EUI64(b *testing.B) {
 }
 
 func TestNetworkAddressRejection(t *testing.T) {
-	g := randomizer.FromSource(newSeqProvider(t, 0, 0xffffff, 1))
+	g := randomizer.New(newSeqProvider(t, 0, 0xffffff, 1))
 	if got := g.Network.Addr(randomizer.IPv4Loopback); got.String() != "127.0.0.1" {
 		t.Fatalf("loopback = %v", got)
 	}
-	g = randomizer.FromSource(newSeqProvider(t, 0, 0, ^uint64(0), 1))
+	g = randomizer.New(newSeqProvider(t, 0, 0, ^uint64(0), 1))
 	if got := g.Network.Addr(randomizer.IPv6Public); got.String() != "2000::1" {
 		t.Fatalf("public IPv6 = %v", got)
 	}

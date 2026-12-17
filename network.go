@@ -2,7 +2,7 @@ package randomizer
 
 //go:generate go run ./internal/ouigen -o oui_table.go
 
-// NetworkGenerator produces network addresses and identifiers using a [Generator]'s source.
+// NetworkGenerator produces network addresses and identifiers using a [Rand]'s source.
 // Its zero value uses the package fast source. Use [New] to create a generator.
 // Concurrent calls must use separate destination buffers.
 type NetworkGenerator struct {

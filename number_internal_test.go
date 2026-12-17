@@ -169,21 +169,52 @@ func TestFillBoundedPowerOfTwoJoint(t *testing.T) {
 	}
 }
 
-func TestFillBoundedRejectionAndTail(t *testing.T) {
-	for _, span := range []uint64{3, 10, 255} {
-		count := int(newBatchSpec(span).k) + 3
-		dst := make([]uint64, count)
-		source := &samplingScript{words: []uint64{0, math.MaxUint64, 0, math.MaxUint64}}
-		fillBounded(dst, 100, span, source)
-		for i, value := range dst {
-			if want := uint64(100) + span - 1; value != want {
-				t.Fatalf("span=%d position=%d gives %d want %d", span, i, value, want)
+func TestFillNBitWidths(t *testing.T) {
+	const word = 0x9fe5a31726d4bc08
+	for width := 1; width < 64; width++ {
+		bound := uint64(1) << width
+		perWord := 64 / width
+		for n := 0; n <= 2*perWord+1; n++ {
+			source := &samplingScript{words: []uint64{word, ^uint64(word), word}}
+			dst := make([]uint64, n)
+			New(source).FillN(dst, bound)
+			if source.next != (n+perWord-1)/perWord {
+				t.Fatalf("width=%d length=%d consumed %d words", width, n, source.next)
+			}
+			for i, got := range dst {
+				want := (source.words[i/perWord] >> (width * (i % perWord))) % bound
+				if got != want {
+					t.Fatalf("width=%d length=%d index=%d got %d want %d", width, n, i, got, want)
+				}
 			}
 		}
-		if source.next != 4 {
-			t.Fatalf("span=%d batch/tail consumed %d words", span, source.next)
+	}
+}
+
+func TestFillRangeBatchTails(t *testing.T) {
+	for _, span := range []uint64{3, 5, 10, 255, 257, 1000, 1<<20 + 1, 1<<31 - 1} {
+		count := int(intervalBatch(span).k)
+		for tail := 1; tail <= count; tail++ {
+			source := &samplingScript{words: []uint64{0, math.MaxUint64, 0, 1}}
+			dst := make([]uint64, count+tail)
+			New(source).FillRange(dst, 100, 100+span)
+			if source.next != 4 {
+				t.Fatalf("span=%d tail=%d consumed %d words", span, tail, source.next)
+			}
+			for i, got := range dst {
+				want := uint64(100)
+				if i < count {
+					want += span - 1
+				}
+				if got != want {
+					t.Fatalf("span=%d tail=%d index=%d got %d want %d", span, tail, i, got, want)
+				}
+			}
 		}
 	}
+}
+
+func TestFillBoundedWideRejection(t *testing.T) {
 	var dst [4]uint64
 	fillBounded(dst[:], math.MaxUint64, 1, &samplingScript{})
 	for _, value := range dst {

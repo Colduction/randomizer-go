@@ -133,7 +133,7 @@ func TestNetworkIPv6EUI64Aliasing(t *testing.T) {
 }
 
 func TestNetworkReservedEUI64Public(t *testing.T) {
-	g := randomizer.FromSource(newSeqProvider(t))
+	g := randomizer.New(newSeqProvider(t))
 	for _, iid := range []uint64{0, 0xfdffffffffffff80, 0xfdffffffffffffff, 0xffffffffffffff80, 0xffffffffffffffff} {
 		var mac [8]byte
 		for i := range mac {
@@ -148,7 +148,7 @@ func TestNetworkReservedEUI64Public(t *testing.T) {
 }
 
 func TestNetworkIPInCIDRAliasing(t *testing.T) {
-	g := randomizer.FromSource(fixedProvider(0x0123456789abcdef))
+	g := randomizer.New(fixedProvider(0x0123456789abcdef))
 	for _, raw := range []string{"10.1.2.0/24", "2001:db8::/32", "2001:db8::/64", "2001:db8::/65", "2001:db8::/120"} {
 		_, network, _ := net.ParseCIDR(raw)
 		want := g.Network.IPInCIDR(nil, network)
@@ -169,7 +169,7 @@ func TestNetworkIPInCIDRAliasing(t *testing.T) {
 }
 
 func TestNetworkFixedResultsConsumeNoEntropy(t *testing.T) {
-	g := randomizer.FromSource(newSeqProvider(t))
+	g := randomizer.New(newSeqProvider(t))
 	for _, kind := range []randomizer.CIDRKind{randomizer.IPv4CIDR, randomizer.IPv6CIDR} {
 		if prefix := g.Network.Prefix(kind, 0); prefix.Bits() != 0 || !prefix.Addr().IsUnspecified() {
 			t.Fatalf("Prefix(%d, 0) = %v", kind, prefix)
@@ -198,7 +198,7 @@ func TestNetworkFixedResultsConsumeNoEntropy(t *testing.T) {
 }
 
 func TestNetworkIPInCIDRInvalidMasks(t *testing.T) {
-	g := randomizer.FromSource(newSeqProvider(t))
+	g := randomizer.New(newSeqProvider(t))
 	cases := []*net.IPNet{
 		{IP: net.IPv4(10, 1, 2, 3), Mask: net.IPMask{255, 0, 255, 0}},
 		{IP: net.ParseIP("2001:db8::1"), Mask: net.IPMask{255, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},

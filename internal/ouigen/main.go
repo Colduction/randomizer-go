@@ -1,4 +1,4 @@
-// Command ouigen regenerates oui_table.go from the IEEE MA-L registry.
+// Ouigen regenerates oui_table.go from the IEEE MA-L registry.
 //
 // It downloads the registry CSV, keeps the assignments of a fixed allowlist of
 // well-known vendors, takes the lowest few OUIs of each, and writes them as a
@@ -19,7 +19,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -29,122 +28,116 @@ import (
 
 const defaultURL = "https://standards-oui.ieee.org/oui/oui.csv"
 
-// vendor pairs a display name with an anchored pattern over the registry's
-// exact "Organization Name" column.
 type vendor struct {
-	match *regexp.Regexp
-	name  string
+	name          string
+	organizations []string
 }
 
-func v(name, pattern string) vendor {
-	return vendor{name: name, match: regexp.MustCompile("^(?:" + pattern + ")$")}
+func newVendor(name string, organizations ...string) vendor {
+	return vendor{name: name, organizations: organizations}
 }
 
-// vendors is the allowlist, matched against the exact organization names in
-// the registry. Patterns are anchored, so an unrelated company that merely
-// contains a vendor's name never matches.
 var vendors = []vendor{
-	v("AMD", `AMD|Advanced Micro Devices, Inc\.`),
-	v("ASUS", `ASUSTek COMPUTER INC\.`),
-	v("AVM", `AVM Audiovisuelles Marketing und Computersysteme GmbH|AVM GmbH`),
-	v("Amazon", `Amazon Technologies Inc\.`),
-	v("Apple", `Apple, Inc\.`),
-	v("Arduino", `ARDUINO AG`),
-	v("Arista", `Arista Networks|Arista Networks, Inc\.`),
-	v("Bosch", `Robert Bosch GmbH`),
-	v("Broadcom", `Broadcom|Broadcom Limited`),
-	v("Brother", `Brother [Ii]ndustries, LTD\.`),
-	v("Canon", `CANON INC\.`),
-	v("Cisco", `Cisco Systems, Inc|Cisco Meraki`),
-	v("Commscope", `Commscope`),
-	v("D-Link", `D-Link International|D-Link Corporation`),
-	v("DJI", `DJI BAIWANG TECHNOLOGY CO LTD`),
-	v("Dell", `Dell Inc\.`),
-	v("Epson", `Seiko Epson Corporation`),
-	v("Ericsson", `Ericsson AB|Ericsson`),
-	v("Espressif", `Espressif Inc\.`),
-	v("Extreme Networks", `Extreme Networks, Inc\.`),
-	v("Fitbit", `Fitbit, Inc\.`),
-	v("Fortinet", `Fortinet, Inc\.`),
-	v("Fujitsu", `FUJITSU LIMITED`),
-	v("Garmin", `Garmin International`),
-	v("Gigabyte", `GIGA-BYTE TECHNOLOGY CO\.,LTD\.`),
-	v("Google", `Google, Inc\.`),
-	v("GoPro", `GoPro`),
-	v("H3C", `New H3C Technologies Co\., Ltd`),
-	v("HP", `Hewlett Packard|HP Inc\.`),
-	v("HPE", `Hewlett Packard Enterprise`),
-	v("Hikvision", `Hangzhou Hikvision Digital Technology Co\.,Ltd\.`),
-	v("Hisense", `HISENSE VISUAL TECHNOLOGY CO\.,LTD`),
-	v("Hitachi", `Hitachi, Ltd\.`),
-	v("Honeywell", `Honeywell`),
-	v("Huawei", `HUAWEI TECHNOLOGIES CO\.,LTD|Huawei Device Co\., Ltd\.`),
-	v("IBM", `IBM Corp|IBM`),
-	v("Intel", `Intel Corporate|Intel Corporation`),
-	v("Juniper", `Juniper Networks`),
-	v("Konica Minolta", `KONICA MINOLTA HOLDINGS, INC\.`),
-	v("Kyocera", `KYOCERA CORPORATION|KYOCERA Corporation`),
-	v("LG", `LG Electronics \(Mobile Communications\)|LG Electronics`),
-	v("Lenovo", `Lenovo Mobile Communication Technology Ltd\.|Lenovo`),
-	v("Linksys", `Cisco-Linksys, LLC`),
-	v("Logitech", `Logitech|Logitech, Inc`),
-	v("MSI", `Micro-Star INTL CO\., LTD\.`),
-	v("Marvell", `Marvell Semiconductors`),
-	v("MediaTek", `MediaTek Inc`),
-	v("Mellanox", `Mellanox Technologies, Inc\.`),
-	v("Meta", `Meta Platforms, Inc\.`),
-	v("Microsoft", `Microsoft Corporation`),
-	v("MikroTik", `Routerboard\.com`),
-	v("Motorola", `Motorola Mobility LLC, a Lenovo Company`),
-	v("NEC", `NEC Platforms, Ltd\.|NEC Corporation`),
-	v("NETGEAR", `NETGEAR`),
-	v("NVIDIA", `NVIDIA Corporation`),
-	v("NXP", `NXP Semiconductors|NXP Semiconductor \(Tianjin\) LTD\.`),
-	v("Nintendo", `Nintendo Co\.,Ltd|Nintendo Co\., Ltd\.`),
-	v("Nokia", `Nokia|Nokia Corporation`),
-	v("Nordic Semiconductor", `Nordic Semiconductor ASA`),
-	v("OPPO", `GUANGDONG OPPO MOBILE TELECOMMUNICATIONS CORP\.,LTD`),
-	v("Oracle", `Oracle Corporation`),
-	v("Palo Alto Networks", `Palo Alto Networks`),
-	v("Panasonic", `Panasonic Corporation AVC Networks Company`),
-	v("Philips", `Philips`),
-	v("QNAP", `QNAP Systems, Inc\.`),
-	v("Qualcomm", `Qualcomm Inc\.`),
-	v("Raspberry Pi", `Raspberry Pi Trading Ltd|Raspberry Pi \(Trading\) Ltd|Raspberry Pi Foundation`),
-	v("Realtek", `REALTEK SEMICONDUCTOR CORP\.`),
-	v("Rockwell Automation", `Rockwell Automation`),
-	v("Roku", `Roku, Inc\.?`),
-	v("Ruckus", `Ruckus Wireless`),
-	v("STMicroelectronics", `STMicro(?:e)?lectronics International NV`),
-	v("Sagemcom", `Sagemcom Broadband SAS`),
-	v("Samsung", `Samsung Electronics Co\.,Ltd`),
-	v("Schneider Electric", `Schneider Electric`),
-	v("Sharp", `SHARP Corporation`),
-	v("Siemens", `Siemens AG|SIEMENS AG`),
-	v("Silicon Labs", `Silicon Laboratories`),
-	v("Sonos", `Sonos, Inc\.`),
-	v("Sony", `Sony Corporation|Sony Interactive Entertainment Inc\.`),
-	v("Super Micro", `Super Micro Computer, Inc\.`),
-	v("Synology", `Synology Incorporated`),
-	v("TCL", `TCL King Electrical Appliances\(Huizhou\)Co\.,Ltd`),
-	v("TP-Link", `TP-LINK TECHNOLOGIES CO\.,LTD\.|TP-Link Systems Inc\.?`),
-	v("Tesla", `Tesla,Inc\.`),
-	v("Texas Instruments", `Texas Instruments`),
-	v("Toshiba", `Toshiba`),
-	v("Ubiquiti", `Ubiquiti Inc`),
-	v("VMware", `VMware, Inc\.`),
-	v("Vizio", `Vizio, Inc`),
-	v("Xerox", `XEROX CORPORATION|Xerox Corporation`),
-	v("Xiaomi", `Xiaomi Communications Co Ltd`),
-	v("ZTE", `zte corporation`),
-	v("Zebra", `Zebra Technologies Inc\.?`),
-	v("eero", `eero inc\.`),
-	v("vivo", `vivo Mobile Communication Co\., Ltd\.`),
+	newVendor("AMD", "AMD", "Advanced Micro Devices, Inc."),
+	newVendor("ASUS", "ASUSTek COMPUTER INC."),
+	newVendor("AVM", "AVM Audiovisuelles Marketing und Computersysteme GmbH", "AVM GmbH"),
+	newVendor("Amazon", "Amazon Technologies Inc."),
+	newVendor("Apple", "Apple, Inc."),
+	newVendor("Arduino", "ARDUINO AG"),
+	newVendor("Arista", "Arista Networks", "Arista Networks, Inc."),
+	newVendor("Bosch", "Robert Bosch GmbH"),
+	newVendor("Broadcom", "Broadcom", "Broadcom Limited"),
+	newVendor("Brother", "Brother Industries, LTD.", "Brother industries, LTD."),
+	newVendor("Canon", "CANON INC."),
+	newVendor("Cisco", "Cisco Systems, Inc", "Cisco Meraki"),
+	newVendor("Commscope", "Commscope"),
+	newVendor("D-Link", "D-Link International", "D-Link Corporation"),
+	newVendor("DJI", "DJI BAIWANG TECHNOLOGY CO LTD"),
+	newVendor("Dell", "Dell Inc."),
+	newVendor("Epson", "Seiko Epson Corporation"),
+	newVendor("Ericsson", "Ericsson AB", "Ericsson"),
+	newVendor("Espressif", "Espressif Inc."),
+	newVendor("Extreme Networks", "Extreme Networks, Inc."),
+	newVendor("Fitbit", "Fitbit, Inc."),
+	newVendor("Fortinet", "Fortinet, Inc."),
+	newVendor("Fujitsu", "FUJITSU LIMITED"),
+	newVendor("Garmin", "Garmin International"),
+	newVendor("Gigabyte", "GIGA-BYTE TECHNOLOGY CO.,LTD."),
+	newVendor("Google", "Google, Inc."),
+	newVendor("GoPro", "GoPro"),
+	newVendor("H3C", "New H3C Technologies Co., Ltd"),
+	newVendor("HP", "Hewlett Packard", "HP Inc."),
+	newVendor("HPE", "Hewlett Packard Enterprise"),
+	newVendor("Hikvision", "Hangzhou Hikvision Digital Technology Co.,Ltd."),
+	newVendor("Hisense", "HISENSE VISUAL TECHNOLOGY CO.,LTD"),
+	newVendor("Hitachi", "Hitachi, Ltd."),
+	newVendor("Honeywell", "Honeywell"),
+	newVendor("Huawei", "HUAWEI TECHNOLOGIES CO.,LTD", "Huawei Device Co., Ltd."),
+	newVendor("IBM", "IBM Corp", "IBM"),
+	newVendor("Intel", "Intel Corporate", "Intel Corporation"),
+	newVendor("Juniper", "Juniper Networks"),
+	newVendor("Konica Minolta", "KONICA MINOLTA HOLDINGS, INC."),
+	newVendor("Kyocera", "KYOCERA CORPORATION", "KYOCERA Corporation"),
+	newVendor("LG", "LG Electronics (Mobile Communications)", "LG Electronics"),
+	newVendor("Lenovo", "Lenovo Mobile Communication Technology Ltd.", "Lenovo"),
+	newVendor("Linksys", "Cisco-Linksys, LLC"),
+	newVendor("Logitech", "Logitech", "Logitech, Inc"),
+	newVendor("MSI", "Micro-Star INTL CO., LTD."),
+	newVendor("Marvell", "Marvell Semiconductors"),
+	newVendor("MediaTek", "MediaTek Inc"),
+	newVendor("Mellanox", "Mellanox Technologies, Inc."),
+	newVendor("Meta", "Meta Platforms, Inc."),
+	newVendor("Microsoft", "Microsoft Corporation"),
+	newVendor("MikroTik", "Routerboard.com"),
+	newVendor("Motorola", "Motorola Mobility LLC, a Lenovo Company"),
+	newVendor("NEC", "NEC Platforms, Ltd.", "NEC Corporation"),
+	newVendor("NETGEAR", "NETGEAR"),
+	newVendor("NVIDIA", "NVIDIA Corporation"),
+	newVendor("NXP", "NXP Semiconductors", "NXP Semiconductor (Tianjin) LTD."),
+	newVendor("Nintendo", "Nintendo Co.,Ltd", "Nintendo Co., Ltd."),
+	newVendor("Nokia", "Nokia", "Nokia Corporation"),
+	newVendor("Nordic Semiconductor", "Nordic Semiconductor ASA"),
+	newVendor("OPPO", "GUANGDONG OPPO MOBILE TELECOMMUNICATIONS CORP.,LTD"),
+	newVendor("Oracle", "Oracle Corporation"),
+	newVendor("Palo Alto Networks", "Palo Alto Networks"),
+	newVendor("Panasonic", "Panasonic Corporation AVC Networks Company"),
+	newVendor("Philips", "Philips"),
+	newVendor("QNAP", "QNAP Systems, Inc."),
+	newVendor("Qualcomm", "Qualcomm Inc."),
+	newVendor("Raspberry Pi", "Raspberry Pi Trading Ltd", "Raspberry Pi (Trading) Ltd", "Raspberry Pi Foundation"),
+	newVendor("Realtek", "REALTEK SEMICONDUCTOR CORP."),
+	newVendor("Rockwell Automation", "Rockwell Automation"),
+	newVendor("Roku", "Roku, Inc.", "Roku, Inc"),
+	newVendor("Ruckus", "Ruckus Wireless"),
+	newVendor("STMicroelectronics", "STMicroelectronics International NV", "STMicrolectronics International NV"),
+	newVendor("Sagemcom", "Sagemcom Broadband SAS"),
+	newVendor("Samsung", "Samsung Electronics Co.,Ltd"),
+	newVendor("Schneider Electric", "Schneider Electric"),
+	newVendor("Sharp", "SHARP Corporation"),
+	newVendor("Siemens", "Siemens AG", "SIEMENS AG"),
+	newVendor("Silicon Labs", "Silicon Laboratories"),
+	newVendor("Sonos", "Sonos, Inc."),
+	newVendor("Sony", "Sony Corporation", "Sony Interactive Entertainment Inc."),
+	newVendor("Super Micro", "Super Micro Computer, Inc."),
+	newVendor("Synology", "Synology Incorporated"),
+	newVendor("TCL", "TCL King Electrical Appliances(Huizhou)Co.,Ltd"),
+	newVendor("TP-Link", "TP-LINK TECHNOLOGIES CO.,LTD.", "TP-Link Systems Inc.", "TP-Link Systems Inc"),
+	newVendor("Tesla", "Tesla,Inc."),
+	newVendor("Texas Instruments", "Texas Instruments"),
+	newVendor("Toshiba", "Toshiba"),
+	newVendor("Ubiquiti", "Ubiquiti Inc"),
+	newVendor("VMware", "VMware, Inc."),
+	newVendor("Vizio", "Vizio, Inc"),
+	newVendor("Xerox", "XEROX CORPORATION", "Xerox Corporation"),
+	newVendor("Xiaomi", "Xiaomi Communications Co Ltd"),
+	newVendor("ZTE", "zte corporation"),
+	newVendor("Zebra", "Zebra Technologies Inc.", "Zebra Technologies Inc"),
+	newVendor("eero", "eero inc."),
+	newVendor("vivo", "vivo Mobile Communication Co., Ltd."),
 }
 
 const ouiSize = 3
 
-// entry is one selected assignment.
 type entry struct {
 	vendor string
 	org    string
@@ -164,8 +157,7 @@ func main() {
 	}
 }
 
-// The IEEE registry answers 418 to Go's default User-Agent.
-func run(output, url string, perVendor int) (err error) {
+func run(output, url string, perVendor int) error {
 	if perVendor < 1 {
 		return errors.New("per-vendor must be positive")
 	}
@@ -179,15 +171,7 @@ func run(output, url string, perVendor int) (err error) {
 	if err != nil {
 		return err
 	}
-	defer func() {
-		if closeErr := resp.Body.Close(); closeErr != nil {
-			err = errors.Join(err, closeErr)
-		}
-	}()
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("fetch %s: %s", url, resp.Status)
-	}
-	records, err := readRegistry(resp.Body)
+	records, err := readResponse(url, resp)
 	if err != nil {
 		return err
 	}
@@ -202,8 +186,19 @@ func run(output, url string, perVendor int) (err error) {
 	return os.WriteFile(output, src, 0o644)
 }
 
-// readRegistry parses the registry CSV, returning the MA-L rows as
-// (assignment, organization) pairs.
+func readResponse(url string, resp *http.Response) (rows [][2]string, err error) {
+	defer func() {
+		if closeErr := resp.Body.Close(); closeErr != nil {
+			rows = nil
+			err = errors.Join(err, closeErr)
+		}
+	}()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("fetch %s: %s", url, resp.Status)
+	}
+	return readRegistry(resp.Body)
+}
+
 func readRegistry(r io.Reader) ([][2]string, error) {
 	reader := csv.NewReader(r)
 	reader.ReuseRecord = true
@@ -232,32 +227,37 @@ func readRegistry(r io.Reader) ([][2]string, error) {
 	}
 }
 
-// selectOUIs keeps, for every vendor, the perVendor lowest universal unicast
-// assignments whose organization matches, sorted by value.
 func selectOUIs(rows [][2]string, vendors []vendor, perVendor int) ([]entry, error) {
 	if perVendor < 1 {
 		return nil, errors.New("per-vendor must be positive")
 	}
-	byVendor := make([][]entry, len(vendors))
-	for _, row := range rows {
-		for i, vend := range vendors {
-			if !vend.match.MatchString(row[1]) {
-				continue
+	owners := make(map[string]int, len(vendors))
+	for i, vend := range vendors {
+		for _, org := range vend.organizations {
+			if _, exists := owners[org]; exists {
+				return nil, fmt.Errorf("duplicate organization %q", org)
 			}
-			var oui [ouiSize]byte
-			if len(row[0]) != hex.EncodedLen(ouiSize) {
-				return nil, fmt.Errorf("assignment %q: bad OUI length", row[0])
-			}
-			if _, err := hex.Decode(oui[:], []byte(row[0])); err != nil {
-				return nil, fmt.Errorf("assignment %q: bad OUI", row[0])
-			}
-			if oui[0]&0x03 == 0 {
-				byVendor[i] = append(byVendor[i], entry{oui: oui, vendor: vend.name, org: row[1]})
-			}
-			break
+			owners[org] = i
 		}
 	}
-	var entries []entry
+	byVendor := make([][]entry, len(vendors))
+	for _, row := range rows {
+		i, ok := owners[row[1]]
+		if !ok {
+			continue
+		}
+		var oui [ouiSize]byte
+		if len(row[0]) != hex.EncodedLen(ouiSize) {
+			return nil, fmt.Errorf("assignment %q: bad OUI length", row[0])
+		}
+		if _, err := hex.Decode(oui[:], []byte(row[0])); err != nil {
+			return nil, fmt.Errorf("assignment %q: bad OUI", row[0])
+		}
+		if oui[0]&0x03 == 0 {
+			byVendor[i] = append(byVendor[i], entry{oui: oui, vendor: vendors[i].name, org: row[1]})
+		}
+	}
+	entries := make([]entry, 0, len(vendors))
 	for i, vend := range vendors {
 		list := byVendor[i]
 		if len(list) == 0 {
@@ -285,8 +285,6 @@ var byteLiterals = func() (values [256]string) {
 	return values
 }()
 
-// A tableRow keeps the syntax nodes and their backing arrays together so
-// the whole table can be allocated in one slice.
 type tableRow struct {
 	elements [ouiSize]ast.Expr
 	list     [1]*ast.Comment
@@ -296,8 +294,6 @@ type tableRow struct {
 	literal  ast.CompositeLit
 }
 
-// render builds the table directly in the syntax tree. The line offsets
-// let the Go printer keep each assignment and its comment on the same line.
 func render(entries []entry, url string) ([]byte, error) {
 	const separator = token.Pos(len(", "))
 	const fixedLines = 7
@@ -368,20 +364,24 @@ func render(entries []entry, url string) ([]byte, error) {
 	}
 	table.Rbrace = pos
 
-	for i, group := range file.Comments {
-		text := group.List[0].Text
-		if !utf8.ValidString(text) || strings.ContainsAny(text, "\r\n\x00\uFEFF") {
-			return nil, fmt.Errorf("invalid text in generated comment %d", i+1)
-		}
-	}
-	size := int(table.End() - base)
-	if !fset.AddFile("oui_table.go", -1, size).SetLines(lines) {
-		return nil, errors.New("invalid generated line offsets")
-	}
 	var buf bytes.Buffer
-	buf.Grow(size + len(entries) + 64)
-	if err := format.Node(&buf, fset, file); err != nil {
+	buf.Grow(int(table.End()-base) + len(entries) + 64)
+	if err := writeTable(&buf, fset, file, lines); err != nil {
 		return nil, err
 	}
 	return buf.Bytes(), nil
+}
+
+func writeTable(w io.Writer, fset *token.FileSet, file *ast.File, lines []int) error {
+	for i, group := range file.Comments {
+		text := group.List[0].Text
+		if !utf8.ValidString(text) || strings.ContainsAny(text, "\r\n\x00\uFEFF") {
+			return fmt.Errorf("invalid text in generated comment %d", i+1)
+		}
+	}
+	size := int(file.End()) - fset.Base()
+	if !fset.AddFile("oui_table.go", -1, size).SetLines(lines) {
+		return errors.New("invalid generated line offsets")
+	}
+	return format.Node(w, fset, file)
 }

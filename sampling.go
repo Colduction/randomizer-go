@@ -3,23 +3,63 @@ package randomizer
 import (
 	"errors"
 	"math/bits"
+	"math/rand/v2"
+	"slices"
 )
 
 // ErrInvalidSample indicates a negative population or a destination longer than the population.
 var ErrInvalidSample = errors.New("invalid sample size")
 
-// Shuffle permutes the slice in place, giving every permutation equal probability.
-// It uses the default source and constant auxiliary space without heap allocations.
-// Concurrent callers must use separate slice storage.
-func Shuffle[T any](values []T) {
-	(*Generator)(nil).Shuffle(values)
+// Perm returns a newly allocated uniform permutation of [0, n).
+// A zero size returns a non-nil empty slice. A negative size panics.
+func Perm(n int) []int { return (*Rand)(nil).Perm(n) }
+
+// Perm returns a newly allocated uniform permutation of [0, n).
+// A zero size returns a non-nil empty slice. A negative size panics.
+// Use [Rand.SampleIndices] to reuse storage or draw a partial sample.
+func (g *Rand) Perm(n int) []int {
+	values := make([]int, n)
+	g.fillPermutation(values)
+	return values
 }
 
-// Shuffle permutes the slice in place, giving every permutation equal probability.
+func (g *Rand) fillPermutation(values []int) {
+	for i := range values {
+		values[i] = i
+	}
+	g.ShuffleSlice(values)
+}
+
+// Shuffle permutes n elements using the supplied swap function.
+// A negative size panics. Use [ShuffleSlice] for a single slice.
+func Shuffle(n int, swap func(i, j int)) { rand.Shuffle(n, swap) }
+
+// Shuffle permutes n elements using the supplied swap function.
+// A negative size panics. Each draw releases the source lock before the
+// callback runs. Use [Rand.ShuffleSlice] for a single slice and one lock
+// per permutation.
+func (g *Rand) Shuffle(n int, swap func(i, j int)) {
+	rand.New(g).Shuffle(n, swap)
+}
+
+// ShuffleSlice permutes the slice in place, giving every permutation equal probability.
+// It uses the default source and constant auxiliary space without heap allocations.
+// Concurrent callers must use separate slice storage.
+func ShuffleSlice[T any](values []T) {
+	(*Rand)(nil).ShuffleSlice(values)
+}
+
+// ShuffleSlice permutes the slice in place, giving every permutation equal probability.
 // It uses constant auxiliary space without heap allocations.
 // Concurrent callers must use separate slice storage.
-// A nil receiver uses the default source.
-func (g *Generator) Shuffle[T any](values []T) {
+// A nil receiver uses the default source. A source panic may leave a partial permutation.
+//
+// Batched Fisher-Yates steps follow Algorithm 4 of [Brackett-Rozinsky and Lemire (2025)].
+// A batch of four bounds up to 2^15 or two up to 2^30 has product below 2^60.
+// Rejecting incomplete batches before swapping preserves uniformity.
+//
+// [Brackett-Rozinsky and Lemire (2025)]: https://arxiv.org/abs/2408.06213
+func (g *Rand) ShuffleSlice[T any](values []T) {
 	if len(values) < 2 {
 		return
 	}
@@ -49,9 +89,6 @@ func shuffleDirect[T any](values []T, p provider) {
 	}
 }
 
-// shuffleBatched draws descending Fisher-Yates choices using Algorithm 4 of
-// Brackett-Rozinsky and Lemire. The product of four bounds up to 2^15, or
-// two up to 2^30, is below 2^60. Most draws need no division.
 func shuffleBatched[T any](values []T, p provider, words *secureWords) {
 	n := len(values)
 	for n > 1<<30 {
@@ -76,16 +113,9 @@ func shuffleBatched[T any](values []T, p provider, words *secureWords) {
 		} else {
 			x = p.Uint64()
 		}
-		bound := uint64(n)
-		first, x := bits.Mul64(x, bound)
-		second, x := bits.Mul64(x, bound-1)
-		third, x := bits.Mul64(x, bound-2)
-		fourth, x := bits.Mul64(x, bound-3)
-		if x < 1<<60 {
-			product := bound * (bound - 1) * (bound - 2) * (bound - 3)
-			if x < product && x < -product%product {
-				continue
-			}
+		first, second, third, fourth, ok := drawQuad(x, uint64(n))
+		if !ok {
+			continue
 		}
 		values[n-1], values[first] = values[first], values[n-1]
 		values[n-2], values[second] = values[second], values[n-2]
@@ -100,21 +130,22 @@ func shuffleBatched[T any](values []T, p provider, words *secureWords) {
 	}
 }
 
-// drawPair extracts two independent choices with bounds n and n-1.
-// Callers limit n to 2^30 so that n*(n-1) is below 2^60.
+func drawQuad(x, n uint64) (int, int, int, int, bool) {
+	first, x := bits.Mul64(x, n)
+	second, x := bits.Mul64(x, n-1)
+	third, x := bits.Mul64(x, n-2)
+	fourth, x := bits.Mul64(x, n-3)
+	product := n * (n - 1) * (n - 2) * (n - 3)
+	return int(first), int(second), int(third), int(fourth), x >= product || x >= -product%product
+}
+
 func drawPair(x, n uint64) (int, int, bool) {
 	first, x := bits.Mul64(x, n)
 	second, x := bits.Mul64(x, n-1)
-	if x < 1<<60 {
-		product := n * (n - 1)
-		if x < product && x < -product%product {
-			return 0, 0, false
-		}
-	}
-	return int(first), int(second), true
+	product := n * (n - 1)
+	return int(first), int(second), x >= product || x >= -product%product
 }
 
-// A full group needs one word, with at most two single swaps at the end.
 func shuffleWord(n int, p provider, words *secureWords) uint64 {
 	if words == nil {
 		return p.Uint64()
@@ -128,7 +159,7 @@ func shuffleWord(n int, p provider, words *secureWords) uint64 {
 // randomness when the population is negative or smaller than the destination.
 // Auxiliary storage is proportional to the sample size, independent of the population.
 func SampleIndices(dst []int, population int) error {
-	return (*Generator)(nil).SampleIndices(dst, population)
+	return (*Rand)(nil).SampleIndices(dst, population)
 }
 
 // SampleIndices fills the destination with distinct indices from [0, population),
@@ -139,25 +170,30 @@ func SampleIndices(dst []int, population int) error {
 // use storage proportional to the sample size, independent of the population.
 // A nil receiver uses the default source. Concurrent callers must use separate
 // destination storage. A source panic may leave a partially filled destination.
-func (g *Generator) SampleIndices(dst []int, population int) error {
+//
+// Partial samples use [Bentley and Floyd's ordered construction] or partial
+// Fisher-Yates swaps. The dense pool records only replacements. Zero denotes
+// the original index because each replacement comes from a positive tail index.
+// Sparse samples apply the swaps in reverse. Each new choice can match at most
+// one index in the distinct suffix. That index moves to the newly available
+// tail, preserving distinctness. A suffix already resolved this way remains
+// unchanged when replayed after excessive hash collisions.
+//
+// [Bentley and Floyd's ordered construction]: https://doi.org/10.1145/30401.315746
+func (g *Rand) SampleIndices(dst []int, population int) error {
 	if population < 0 || len(dst) > population {
 		return ErrInvalidSample
 	}
 	if len(dst) == 0 {
 		return nil
 	}
-	if population == 1 {
-		dst[0] = 0
+	if len(dst) == population {
+		g.fillPermutation(dst)
 		return nil
 	}
 	p := openProvider(g.source())
 	defer p.close()
-	if len(dst) == population {
-		for i := range dst {
-			dst[i] = i
-		}
-		shuffleValues(dst, p.provider)
-	} else if len(dst) <= 16 {
+	if len(dst) <= 16 {
 		sampleFloyd(dst, population, p.provider)
 	} else {
 		samplePartial(dst, population, p.provider)
@@ -165,8 +201,6 @@ func (g *Generator) SampleIndices(dst []int, population int) error {
 	return nil
 }
 
-// Floyd visits growing bounds. For batched draws, process the descending
-// choices from right to left. Streaming sources keep their forward draw order.
 func sampleFloyd(dst []int, population int, p provider) {
 	switch p.(type) {
 	case fastProvider, cryptoProvider:
@@ -199,14 +233,14 @@ func sampleFloydBatched(dst []int, population int, p provider) {
 	}
 }
 
-// samplePartial stores the descending Fisher-Yates choices in the output
-// buffer, then resolves the swaps using a dense or sparse permutation.
+const sampleStackSlots = 1024
+
 func samplePartial(dst []int, population int, p provider) {
 	sampleChoices(dst, population, p)
 	switch {
-	case population-len(dst) <= len(dst):
+	case population <= sampleStackSlots || (population-1)/4 < len(dst):
 		sampleDense(dst, population)
-	case len(dst) <= 64:
+	case len(dst) <= 1<<16-1:
 		sampleSmallSparse(dst, population)
 	default:
 		sampleSparse(dst, population)
@@ -215,7 +249,25 @@ func samplePartial(dst []int, population int, p provider) {
 
 func sampleChoices(dst []int, population int, p provider) {
 	secure := secureWordBuffer(p)
-	if _, reader := p.(*readerStream); !reader && population <= 1<<30 {
+	_, reader := p.(*readerStream)
+	if !reader && population <= 1<<15 {
+		for len(dst) >= 4 {
+			var x uint64
+			if secure != nil {
+				x = secure.next(len(dst)/4 + (len(dst)%4+1)/2)
+			} else {
+				x = p.Uint64()
+			}
+			first, second, third, fourth, ok := drawQuad(x, uint64(population))
+			if !ok {
+				continue
+			}
+			dst[0], dst[1], dst[2], dst[3] = first, second, third, fourth
+			dst = dst[4:]
+			population -= 4
+		}
+	}
+	if !reader && population <= 1<<30 {
 		for len(dst) >= 2 {
 			var x uint64
 			if secure != nil {
@@ -243,80 +295,78 @@ func sampleChoices(dst []int, population int, p provider) {
 	}
 }
 
-// The stack table holds at most 64 mappings and stays at most half full.
-// Keys are stored plus one so that zero always denotes a free slot, even
-// when sampling index zero in a population of maximum int size.
 func sampleSmallSparse(dst []int, population int) {
-	var keys, values [128]int
-	for i, j := range dst {
-		last := population - i - 1
-		slot := sampleSlot(&keys, j)
-		value := j
-		if keys[slot] != 0 {
-			value = values[slot]
+	var local [sampleStackSlots]uint16
+	slots := local[:]
+	if len(dst) > len(local)/4 {
+		size := 4 << bits.Len(uint(len(dst)-1))
+		slots = make([]uint16, size)
+	}
+	probes := len(dst)
+	for i, j := range slices.Backward(dst) {
+		slot := j & (len(slots) - 1)
+		for slots[slot] != 0 {
+			previous := int(slots[slot]) - 1
+			if dst[previous] == j {
+				last := population - i - 1
+				dst[previous] = last
+				tail := last & (len(slots) - 1)
+				for slots[tail] != 0 {
+					probes--
+					tail = (tail + 1) & (len(slots) - 1)
+				}
+				slots[tail] = slots[slot]
+				break
+			}
+			probes--
+			slot = (slot + 1) & (len(slots) - 1)
 		}
-		tail := sampleSlot(&keys, last)
-		replacement := last
-		if keys[tail] != 0 {
-			replacement = values[tail]
+		slots[slot] = uint16(i + 1)
+		if probes < 0 && len(dst) > len(local)/4 {
+			sampleSparse(dst, population)
+			return
 		}
-		keys[slot], values[slot] = j+1, replacement
-		dst[i] = value
 	}
 }
 
-func sampleSlot(keys *[128]int, index int) int {
-	slot := index & 127
-	for keys[slot] != 0 && keys[slot] != index+1 {
-		slot = (slot + 1) & 127
-	}
-	return slot
-}
-
-// Each step retires the last index permanently. Keeping its stale mapping
-// costs at most one entry per draw and avoids a map deletion.
 func sampleSparse(dst []int, population int) {
-	remap := make(map[int]int, len(dst))
-	for i, j := range dst {
-		remaining := population - i
-		value, ok := remap[j]
-		if !ok {
-			value = j
+	positions := make(map[int]int, len(dst))
+	for i, j := range slices.Backward(dst) {
+		if previous, ok := positions[j]; ok {
+			last := population - i - 1
+			dst[previous] = last
+			positions[last] = previous
 		}
-		last := remaining - 1
-		replacement, ok := remap[last]
-		if !ok {
-			replacement = last
-		}
-		if j != last {
-			remap[j] = replacement
-		}
-		dst[i] = value
+		positions[j] = i
 	}
 }
 
-// sampleDense performs the same partial Fisher-Yates swaps as sampleSparse
-// when the entire permutation fits in twice the sample size. A population
-// of 2^16 still fits in 16-bit slots because the last index is 2^16-1.
 func sampleDense(dst []int, population int) {
-	var local [1024]uint16
+	var local [sampleStackSlots]uint16
 	switch {
 	case population <= len(local):
 		samplePool(dst, local[:population])
 	case population <= 1<<16:
 		samplePool(dst, make([]uint16, population))
+	case bits.UintSize == 64 && uint64(population) <= 1<<32:
+		samplePool(dst, make([]uint32, population))
 	default:
 		samplePool(dst, make([]int, population))
 	}
 }
 
-func samplePool[T uint16 | int](dst []int, pool []T) {
-	for i := range pool {
-		pool[i] = T(i)
-	}
+func samplePool[T uint16 | uint32 | int](dst []int, pool []T) {
 	for i, j := range dst {
-		remaining := len(pool) - i
-		dst[i] = int(pool[j])
-		pool[j] = pool[remaining-1]
+		last := len(pool) - i - 1
+		value := int(pool[j])
+		if value == 0 {
+			value = j
+		}
+		replacement := int(pool[last])
+		if replacement == 0 {
+			replacement = last
+		}
+		dst[i] = value
+		pool[j] = T(replacement)
 	}
 }

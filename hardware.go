@@ -30,8 +30,8 @@ const (
 	HardwareEUI64
 
 	// HardwareEUI64FromMAC identifies the IEEE EUI-64 encapsulation of a
-	// 6-byte MAC address: the OUI, 0xff 0xfe, then the extension. The U/L
-	// bit is kept; see [HardwareModifiedEUI64FromMAC] for the IPv6 form.
+	// 6-byte MAC address. The OUI precedes 0xff 0xfe and the extension.
+	// The U/L bit is kept. See [HardwareModifiedEUI64FromMAC] for the IPv6 form.
 	HardwareEUI64FromMAC
 
 	// HardwareMACPrefix identifies a random MAC address that starts with
@@ -40,16 +40,16 @@ const (
 	HardwareMACPrefix
 
 	// HardwareMACAAI identifies an IEEE 802c Administratively Assigned
-	// Identifier: a local unicast MAC address in SLAP quadrant 00 (second
+	// Identifier, a local unicast MAC address in SLAP quadrant 00 (second
 	// hexadecimal digit 2).
 	HardwareMACAAI
 
-	// HardwareMACELI identifies an IEEE 802c Extended Local Identifier: a
+	// HardwareMACELI identifies an IEEE 802c Extended Local Identifier, a
 	// local unicast MAC address in SLAP quadrant 01 formed from the 24-bit
 	// Company ID in [HardwareOptions.CID] (second hexadecimal digit A).
 	HardwareMACELI
 
-	// HardwareMACSAI identifies an IEEE 802c Standard Assigned Identifier: a
+	// HardwareMACSAI identifies an IEEE 802c Standard Assigned Identifier, a
 	// local unicast MAC address in SLAP quadrant 11 (second hexadecimal digit E).
 	HardwareMACSAI
 
@@ -64,18 +64,19 @@ const (
 	HardwareModifiedEUI64FromMAC
 
 	// HardwareBluetoothStatic identifies a Bluetooth static random device
-	// address: the two most significant bits are 11 and the 46 random bits
+	// address. The two most significant bits are 11 and the 46 random bits
 	// are neither all zero nor all one.
 	HardwareBluetoothStatic
 
 	// HardwareBluetoothNRPA identifies a Bluetooth non-resolvable private
-	// address: the two most significant bits are 00 and the 46 random bits
+	// address. The two most significant bits are 00 and the 46 random bits
 	// are neither all zero nor all one.
 	HardwareBluetoothNRPA
 
-	// HardwareBluetoothRPA identifies a Bluetooth resolvable private address:
-	// a 24-bit prand with top bits 01 followed by hash = ah(IRK, prand) when
-	// [HardwareOptions.IRK] is set, or a random hash otherwise.
+	// HardwareBluetoothRPA identifies a Bluetooth resolvable private address.
+	// The 24-bit prand has top bits 01 and is followed by the 24-bit hash.
+	// With [HardwareOptions.IRK], the hash is the low 24 bits of AES-128
+	// encryption of the zero-padded prand (Bluetooth Core, Vol 3, Part H, §2.2.2).
 	HardwareBluetoothRPA
 
 	// HardwareBluetoothPublic identifies a Bluetooth public device address,
@@ -92,14 +93,16 @@ type HardwareOptions struct {
 	// Prefix supplies the leading bits for [HardwareMACPrefix].
 	Prefix []byte
 
-	// IRK is the 16-byte Identity Resolving Key hashed into a
-	// [HardwareBluetoothRPA]; nil selects a random hash.
+	// IRK is the 16-byte Identity Resolving Key for [HardwareBluetoothRPA].
+	// The package caches one key by value and its AES cipher for concurrent reuse.
+	//
+	// Default: a random hash when nil.
 	IRK []byte
 
 	// OUI supplies the prefix for [HardwareMACOUI].
 	OUI [3]byte
 
-	// CID supplies the IEEE Company ID for [HardwareMACELI]; its first byte
+	// CID supplies the IEEE Company ID for [HardwareMACELI]. Its first byte
 	// must have the form xA.
 	CID [3]byte
 
@@ -123,12 +126,14 @@ func random46(p provider) uint64 {
 	}
 }
 
-// Hardware writes a link-layer address selected by kind into dst and returns it.
+// Hardware writes a link-layer address selected by kind and returns it.
+// It reuses the destination from the start when capacity permits.
 // It returns nil for [HardwareEUI64FromMAC] and [HardwareModifiedEUI64FromMAC]
 // when [HardwareOptions.MAC] is not 6 bytes, for [HardwareMACPrefix] when the prefix is
 // invalid, for [HardwareMACELI] when [HardwareOptions.CID] is not a Company ID, and for
 // [HardwareBluetoothRPA] when [HardwareOptions.IRK] is neither nil nor 16 bytes.
-// Source slices may overlap the destination. Invalid input leaves it unchanged.
+// Source slices may overlap the destination. Invalid input leaves it unchanged
+// and consumes no random words.
 func (g NetworkGenerator) Hardware(dst []byte, kind HardwareKind, options HardwareOptions) net.HardwareAddr {
 	if g.provider == nil {
 		return randomHardware(dst, kind, &options, fastProvider{})
@@ -230,8 +235,12 @@ func randomHardware(dst []byte, kind HardwareKind, options *HardwareOptions, p p
 		putUint48(b, r)
 		return net.HardwareAddr(b)
 	case HardwareBluetoothRPA:
-		if options.IRK != nil && len(options.IRK) != 16 {
-			return nil
+		var c *rpaCipher
+		if options.IRK != nil {
+			c = cipherForIRK(options.IRK)
+			if c == nil {
+				return nil
+			}
 		}
 		x := p.Uint64()
 		prand := uint32(x) & (1<<22 - 1)
@@ -241,8 +250,8 @@ func randomHardware(dst []byte, kind HardwareKind, options *HardwareOptions, p p
 		}
 		prand |= 1 << 22
 		var hash uint32
-		if options.IRK != nil {
-			hash = bluetoothHash(options.IRK, prand)
+		if c != nil {
+			hash = c.hash(prand)
 		} else {
 			hash = uint32(x>>32) & 0xffffff
 		}
@@ -268,9 +277,11 @@ func putUint48(b []byte, x uint64) {
 	b[3], b[4], b[5] = byte(x>>16), byte(x>>8), byte(x)
 }
 
+const irkSize = 16
+
 type rpaCipher struct {
 	block cipher.Block
-	irk   [16]byte
+	irk   [irkSize]byte
 }
 
 var (
@@ -278,17 +289,23 @@ var (
 	rpaScratch = sync.Pool{New: func() any { return new([32]byte) }}
 )
 
-func bluetoothHash(irk []byte, prand uint32) uint32 {
-	key := [16]byte(irk)
-	c := rpaCache.Load()
-	if c == nil || c.irk != key {
-		block, err := aes.NewCipher(key[:])
-		if err != nil {
-			panic(err)
-		}
-		c = &rpaCipher{irk: key, block: block}
-		rpaCache.Store(c)
+func cipherForIRK(irk []byte) *rpaCipher {
+	if len(irk) > irkSize {
+		return nil
 	}
+	if c := rpaCache.Load(); c != nil && len(irk) == irkSize && c.irk == [irkSize]byte(irk) {
+		return c
+	}
+	block, err := aes.NewCipher(irk)
+	if err != nil {
+		return nil
+	}
+	c := &rpaCipher{irk: [irkSize]byte(irk), block: block}
+	rpaCache.Store(c)
+	return c
+}
+
+func (c *rpaCipher) hash(prand uint32) uint32 {
 	buf := rpaScratch.Get().(*[32]byte)
 	defer rpaScratch.Put(buf)
 	clear(buf[:16])

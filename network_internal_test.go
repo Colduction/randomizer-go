@@ -58,8 +58,23 @@ func TestIsPublicASN(t *testing.T) {
 
 func TestBluetoothHashVector(t *testing.T) {
 	irk := []byte{0xec, 0x02, 0x34, 0xa3, 0x57, 0xc8, 0xad, 0x05, 0x34, 0x10, 0x10, 0xa6, 0x0a, 0x39, 0x7d, 0x9b}
-	if got := bluetoothHash(irk, 0x708194); got != 0x0dfbaa {
-		t.Fatalf("bluetoothHash = %06x, want 0dfbaa", got)
+	c := cipherForIRK(irk)
+	if got := c.hash(0x708194); got != 0x0dfbaa {
+		t.Fatalf("Bluetooth hash = %06x, want 0dfbaa", got)
+	}
+	storage := make([]byte, 33)
+	copy(storage, irk)
+	for n := 0; n <= len(storage); n++ {
+		if n == len(irk) {
+			continue
+		}
+		if cipherForIRK(storage[:n]) != nil || cipherForIRK(irk) != c {
+			t.Fatalf("invalid key size %d changed the cached cipher", n)
+		}
+	}
+	clear(irk)
+	if got := cipherForIRK(storage[:16]); got != c || got.hash(0x708194) != 0x0dfbaa {
+		t.Fatal("mutating caller storage affected cached key material")
 	}
 }
 
@@ -85,7 +100,7 @@ func TestBatchSpecs(t *testing.T) {
 	}
 }
 
-func generatorAt(index, bound uint64) *Generator {
+func generatorAt(index, bound uint64) *Rand {
 	word := ^uint64(0)
 	if index < bound-1 {
 		var rem uint64
@@ -94,7 +109,7 @@ func generatorAt(index, bound uint64) *Generator {
 			word--
 		}
 	}
-	return FromReader(bytes.NewReader(binary.LittleEndian.AppendUint64(nil, word)))
+	return NewFromReader(bytes.NewReader(binary.LittleEndian.AppendUint64(nil, word)))
 }
 
 func TestNetworkJointHardwareChoices(t *testing.T) {
@@ -202,6 +217,22 @@ func TestTelecomJointDecimalChoices(t *testing.T) {
 			putIMEIRank(dst[:], rank)
 			if want := fmt.Sprintf("%s%012d", code, serial); string(dst[:]) != want {
 				t.Fatalf("IMEI rank %d yields %q, want %q", rank, dst, want)
+			}
+			for version := range 99 {
+				rank := uint64(index*99+version)*1_000_000_000_000 + serial
+				var id [16]byte
+				for _, options := range []TelecomOptions{{}, {Test: true}, {TAC: "35123456", Test: true}} {
+					putIMEISVRank(id[:], rank, &options)
+					want := fmt.Sprintf("%s%012d%02d", code, serial, version)
+					if options.TAC != "" {
+						want = options.TAC + want[8:]
+					} else if options.Test {
+						want = "00" + want[2:]
+					}
+					if string(id[:]) != want {
+						t.Fatalf("IMEISV rank %d options %+v yields %q, want %q", rank, options, id, want)
+					}
+				}
 			}
 		}
 	}

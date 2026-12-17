@@ -5,7 +5,7 @@ import (
 	"unsafe"
 )
 
-// TelecomGenerator produces mobile identifiers using a [Generator]'s source.
+// TelecomGenerator produces mobile identifiers using a [Rand]'s source.
 // Its zero value uses the package fast source. Use [New] to create a generator.
 // Concurrent calls must use separate destination buffers.
 type TelecomGenerator struct {
@@ -98,7 +98,11 @@ func (t TelecomGenerator) String(kind TelecomKind, options TelecomOptions) strin
 // unchanged without consuming randomness when options are invalid.
 // Generated reporting body identifiers and country codes are selected uniformly
 // from their respective tables. For each choice, all combinations of generated
-// serial and account digits are equally likely.
+// serial and account digits are equally likely. A generated [IMEISV] software
+// version is uniform from 00 to 98 and independent of the preceding digits.
+// [IMEI] and [ICCID] use the Luhn formula (GSMA TS.06 Annex D and ITU-T E.118 Figure 1).
+// The rightmost payload digit is doubled first. Each digit contributes at
+// most nine to the sum, so 180 bounds the sum and is a multiple of ten.
 func (t TelecomGenerator) Append(dst []byte, kind TelecomKind, options TelecomOptions) []byte {
 	if t.provider == nil {
 		return appendTelecom(dst, kind, &options, fastProvider{})
@@ -115,7 +119,7 @@ func appendTelecom(dst []byte, kind TelecomKind, options *TelecomOptions, p prov
 		if length == 0 {
 			length = 19
 		}
-		if length < 18 || length > 20 {
+		if length < 18 || length > maxICCIDLength {
 			return dst
 		}
 		if options.IIN != "" && (!isDigits(options.IIN, 3, 7) || options.IIN[0] != '8' || options.IIN[1] != '9') {
@@ -123,16 +127,18 @@ func appendTelecom(dst []byte, kind TelecomKind, options *TelecomOptions, p prov
 		}
 		out := slices.Grow(dst, length)[:len(dst)+length]
 		payload := out[len(dst) : len(out)-1]
-		fillICCIDPayload(payload, options.IIN, p)
-		out[len(out)-1] = luhnCheckDigit(payload)
+		sum := fillICCIDPayload(payload, options.IIN, p)
+		out[len(out)-1] = luhnCheckDigit(sum)
 		return out
 	case MEID:
 		x := boundedFrom(p.Uint64(), 0x60<<48, p)
-		out := slices.Grow(dst, 14)
+		out := slices.Grow(dst, 14)[:len(dst)+14]
+		id := out[len(dst):]
 		rr := byte(x>>48) + 0xa0
-		out = append(out, uhexdict[rr>>4], uhexdict[rr&0x0f])
+		id[0], id[1] = uhexdict[rr>>4], uhexdict[rr&0x0f]
 		for i := range 12 {
-			out = append(out, uhexdict[(x>>(i*4))&0x0f])
+			id[i+2] = uhexdict[x&0x0f]
+			x >>= 4
 		}
 		return out
 	default:
@@ -148,75 +154,98 @@ func appendTelecom(dst []byte, kind TelecomKind, options *TelecomOptions, p prov
 		}
 		out := slices.Grow(dst, length)[:len(dst)+length]
 		id := out[len(dst):]
-		fillIMEIPayload(id[:14], options, p)
-		switch {
-		case kind != IMEISV:
-			id[14] = luhnCheckDigit(id[:14])
-		case options.SVN != "":
+		if kind != IMEISV {
+			id[14] = luhnCheckDigit(fillIMEIPayload(id[:14], options, p))
+			return out
+		}
+		if options.SVN != "" {
+			fillIMEIPayload(id[:14], options, p)
 			copy(id[14:], options.SVN)
+			return out
+		}
+		switch p.(type) {
+		case fastProvider, cryptoProvider:
+			rank := boundedFrom(p.Uint64(), uint64(len(reportingBodyIDs))*imeiPerBody*softwareVersions, p)
+			putIMEISVRank(id, rank, options)
 		default:
-			v := byte(boundedFrom(p.Uint64(), 99, p))
-			id[14], id[15] = '0'+v/10, '0'+v%10
+			fillIMEIPayload(id[:14], options, p)
+			pair := &digitPairs[boundedFrom(p.Uint64(), softwareVersions, p)]
+			id[14], id[15] = pair[0], pair[1]
 		}
 		return out
 	}
 }
 
 const (
+	softwareVersions      = 99
+	maxICCIDLength        = 20
 	imeiPerBody           = 1_000_000_000_000
 	maxAccountsPerCountry = 10_000_000_000_000_000
 )
 
-func putIMEIRank(dst []byte, rank uint64) {
+func putIMEIRank(dst []byte, rank uint64) byte {
 	copy(dst[:2], reportingBodyIDs[rank/imeiPerBody][:2])
-	putDigits(dst[2:], rank)
+	return luhnPair(dst[0], dst[1]) + putDigits(dst[2:], rank)
 }
 
-func putICCIDRank(dst []byte, rank uint64) {
-	n := copy(dst, countryCodes[rank/maxAccountsPerCountry])
-	putDigits(dst[n:], rank)
-}
-
-func fillIMEIPayload(dst []byte, options *TelecomOptions, p provider) {
+func putIMEISVRank(dst []byte, rank uint64, options *TelecomOptions) {
+	choice := rank / imeiPerBody
+	version := &digitPairs[choice%softwareVersions]
+	dst[14], dst[15] = version[0], version[1]
 	if options.TAC != "" {
 		copy(dst[:8], options.TAC)
-		fillDigits(dst[8:], p)
+		putDigits(dst[8:14], rank)
 		return
+	}
+	if options.Test {
+		dst[0], dst[1] = '0', '0'
+	} else {
+		copy(dst[:2], reportingBodyIDs[choice/softwareVersions][:2])
+	}
+	putDigits(dst[2:14], rank)
+}
+
+func putICCIDRank(dst []byte, rank uint64) byte {
+	n := copy(dst, countryCodes[rank/maxAccountsPerCountry])
+	return luhnSum(dst[:n], len(dst)-n) + putDigits(dst[n:], rank)
+}
+
+func fillIMEIPayload(dst []byte, options *TelecomOptions, p provider) byte {
+	if options.TAC != "" {
+		copy(dst[:8], options.TAC)
+		return luhnSum(dst[:8], 6) + fillDigits(dst[8:], p)
 	}
 	switch p.(type) {
 	case fastProvider, cryptoProvider:
 		if options.Test {
 			dst[0], dst[1] = '0', '0'
-			fillDigits(dst[2:], p)
-			return
+			return fillDigits(dst[2:], p)
 		}
 		rank := boundedFrom(p.Uint64(), uint64(len(reportingBodyIDs))*imeiPerBody, p)
-		putIMEIRank(dst, rank)
+		return putIMEIRank(dst, rank)
 	default:
 		rbi := "00"
 		if !options.Test {
 			rbi = reportingBodyIDs[boundedFrom(p.Uint64(), uint64(len(reportingBodyIDs)), p)]
 		}
 		dst[0], dst[1] = rbi[0], rbi[1]
-		fillDigits(dst[2:8], p)
-		fillDigits(dst[8:], p)
+		return luhnPair(dst[0], dst[1]) + fillDigits(dst[2:8], p) + fillDigits(dst[8:], p)
 	}
 }
 
-func fillICCIDPayload(dst []byte, iin string, p provider) {
+func fillICCIDPayload(dst []byte, iin string, p provider) byte {
 	if iin != "" {
 		n := copy(dst, iin)
-		fillDigits(dst[n:], p)
-		return
+		return luhnSum(dst[:n], len(dst)-n) + fillDigits(dst[n:], p)
 	}
 	dst[0], dst[1] = '8', '9'
 	switch p.(type) {
 	case fastProvider, cryptoProvider:
 		rank := boundedFrom(p.Uint64(), uint64(len(countryCodes))*maxAccountsPerCountry, p)
-		putICCIDRank(dst[2:], rank)
+		return luhnSum(dst[:2], len(dst)-2) + putICCIDRank(dst[2:], rank)
 	default:
-		n := copy(dst[2:], countryCodes[boundedFrom(p.Uint64(), uint64(len(countryCodes)), p)])
-		fillDigits(dst[2+n:], p)
+		n := 2 + copy(dst[2:], countryCodes[boundedFrom(p.Uint64(), uint64(len(countryCodes)), p)])
+		return luhnSum(dst[:n], len(dst)-n) + fillDigits(dst[n:], p)
 	}
 }
 
@@ -232,42 +261,60 @@ func isDigits(s string, minLen, maxLen int) bool {
 	return true
 }
 
-const digitPairs = "00010203040506070809" +
-	"10111213141516171819" + "20212223242526272829" +
-	"30313233343536373839" + "40414243444546474849" +
-	"50515253545556575859" + "60616263646566676869" +
-	"70717273747576777879" + "80818283848586878889" +
-	"90919293949596979899"
+var luhnDouble = [10]byte{0, 2, 4, 6, 8, 1, 3, 5, 7, 9}
 
-func fillDigits(dst []byte, p provider) {
+var digitPairs = func() (pairs [100][3]byte) {
+	for i := range pairs {
+		a, b := byte(i/10), byte(i%10)
+		pairs[i] = [3]byte{'0' + a, '0' + b, luhnPair('0'+a, '0'+b)}
+	}
+	return pairs
+}()
+
+func fillDigits(dst []byte, p provider) byte {
 	x := p.Uint64()
 	for x >= 18_000_000_000_000_000_000 {
 		x = p.Uint64()
 	}
-	putDigits(dst, x)
+	return putDigits(dst, x)
 }
 
-func putDigits(dst []byte, x uint64) {
+func putDigits(dst []byte, x uint64) byte {
+	var sum byte
 	i := len(dst)
 	for ; i >= 2; i -= 2 {
-		j := 2 * (x % 100)
-		dst[i-2], dst[i-1] = digitPairs[j], digitPairs[j+1]
+		pair := &digitPairs[x%100]
+		dst[i-2], dst[i-1] = pair[0], pair[1]
+		sum += pair[2]
 		x /= 100
 	}
 	if i != 0 {
 		dst[0] = '0' + byte(x%10)
+		sum += luhnDouble[x%10]
 	}
+	return sum
 }
 
-func luhnCheckDigit(payload []byte) byte {
-	doubled := [10]byte{0, 2, 4, 6, 8, 1, 3, 5, 7, 9}
-	var sum int
+func luhnPair(a, b byte) byte {
+	return a - '0' + luhnDouble[b-'0']
+}
+
+func luhnSum(payload []byte, trailing int) byte {
+	var sum byte
 	i := len(payload)
+	if trailing&1 != 0 && i > 0 {
+		i--
+		sum = payload[i] - '0'
+	}
 	for ; i >= 2; i -= 2 {
-		sum += int(payload[i-2]-'0') + int(doubled[payload[i-1]-'0'])
+		sum += luhnPair(payload[i-2], payload[i-1])
 	}
 	if i != 0 {
-		sum += int(doubled[payload[0]-'0'])
+		sum += luhnDouble[payload[0]-'0']
 	}
-	return '0' + byte((10-sum%10)%10)
+	return sum
+}
+
+func luhnCheckDigit(sum byte) byte {
+	return '0' + (9*maxICCIDLength-sum)%10
 }

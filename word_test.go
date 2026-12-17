@@ -247,54 +247,25 @@ func TestWordOctalOutput(t *testing.T) {
 }
 
 func TestWordCustomOutput(t *testing.T) {
+	type letters string
+	type octets []byte
 	const n = 4096
-	const dict = "AABCXYZ9"
+	const dict = "AABCXYZ9\x00\xff"
 	allow := makeAlphabet(dict)
 
-	s := noAdjacentWord.Custom(dict, n)
-	if len(s) != n {
-		t.Fatalf("Custom length = %d, want %d", len(s), n)
+	for name, out := range map[string][]byte{
+		"Custom/string":      []byte(noAdjacentWord.Custom(letters(dict), n)),
+		"Custom/bytes":       []byte(noAdjacentWord.Custom(octets(dict), n)),
+		"CustomBytes/string": noAdjacentWord.CustomBytes(letters(dict), n),
+		"CustomBytes/bytes":  noAdjacentWord.CustomBytes(octets(dict), n),
+	} {
+		if len(out) != n || !allInAlphabet(out, allow) || hasAdjacentDuplicate(out) {
+			t.Fatalf("%s produced invalid output of length %d", name, len(out))
+		}
 	}
-	sb := []byte(s)
-	if !allInAlphabet(sb, allow) {
-		t.Fatal("Custom produced invalid character")
-	}
-	if hasAdjacentDuplicate(sb) {
-		t.Fatal("Custom produced adjacent duplicate character")
-	}
-
-	fromBytes := noAdjacentWord.CustomFromBytes([]byte(dict), n)
-	if len(fromBytes) != n {
-		t.Fatalf("CustomFromBytes length = %d, want %d", len(fromBytes), n)
-	}
-	fromBytesBytes := []byte(fromBytes)
-	if !allInAlphabet(fromBytesBytes, allow) {
-		t.Fatal("CustomFromBytes produced invalid character")
-	}
-	if hasAdjacentDuplicate(fromBytesBytes) {
-		t.Fatal("CustomFromBytes produced adjacent duplicate character")
-	}
-
-	b := noAdjacentWord.CustomBytes([]byte(dict), n)
-	if len(b) != n {
-		t.Fatalf("CustomBytes length = %d, want %d", len(b), n)
-	}
-	if !allInAlphabet(b, allow) {
-		t.Fatal("CustomBytes produced invalid character")
-	}
-	if hasAdjacentDuplicate(b) {
-		t.Fatal("CustomBytes produced adjacent duplicate character")
-	}
-
-	fromString := noAdjacentWord.CustomBytesFromString(dict, n)
-	if len(fromString) != n {
-		t.Fatalf("CustomBytesFromString length = %d, want %d", len(fromString), n)
-	}
-	if !allInAlphabet(fromString, allow) {
-		t.Fatal("CustomBytesFromString produced invalid character")
-	}
-	if hasAdjacentDuplicate(fromString) {
-		t.Fatal("CustomBytesFromString produced adjacent duplicate character")
+	var empty octets
+	if noAdjacentWord.Custom(empty, 1) != "" || noAdjacentWord.CustomBytes(empty, 1) != nil || noAdjacentWord.AppendCustom(nil, empty, 1) != nil {
+		t.Fatal("a nil dictionary produced output")
 	}
 }
 
@@ -314,7 +285,7 @@ func TestWordCustomInvalidOutput(t *testing.T) {
 	if got := noAdjacentWord.CustomBytes([]byte("AB"), 0); got != nil {
 		t.Fatalf("CustomBytes zero length = %v, want nil", got)
 	}
-	if got := noAdjacentWord.CustomBytes(nil, 1); got != nil {
+	if got := noAdjacentWord.CustomBytes[[]byte](nil, 1); got != nil {
 		t.Fatalf("CustomBytes nil dictionary = %v, want nil", got)
 	}
 	if got := noAdjacentWord.CustomBytes([]byte("AA"), 2); got != nil {
@@ -343,15 +314,15 @@ func TestWordAppendCustom(t *testing.T) {
 		t.Fatal("AppendCustom produced adjacent duplicate character")
 	}
 
-	fromBytes := noAdjacentWord.AppendCustomFromBytes(dst[:4], []byte(dict), n)
+	fromBytes := noAdjacentWord.AppendCustom(dst[:4], []byte(dict), n)
 	if len(fromBytes) != n+4 || string(fromBytes[:4]) != "key:" || &fromBytes[4] != &buf[4] {
-		t.Fatal("AppendCustomFromBytes did not preserve prefix or reuse caller buffer")
+		t.Fatal("AppendCustom did not preserve prefix or reuse caller buffer")
 	}
 	if !allInAlphabet(fromBytes[4:], allow) {
-		t.Fatal("AppendCustomFromBytes produced invalid character")
+		t.Fatal("AppendCustom produced invalid character")
 	}
 	if hasAdjacentDuplicate(fromBytes[4:]) {
-		t.Fatal("AppendCustomFromBytes produced adjacent duplicate character")
+		t.Fatal("AppendCustom produced adjacent duplicate character")
 	}
 
 	invalid := noAdjacentWord.AppendCustom([]byte("x"), "AA", 2)
@@ -537,7 +508,7 @@ func TestWordUniformity(t *testing.T) {
 }
 
 func TestWordFixedProviderLanes(t *testing.T) {
-	w := randomizer.FromSource(fixedProvider(^uint64(0))).Word.WithMode(randomizer.NoAdjacentRepeats)
+	w := randomizer.New(fixedProvider(^uint64(0))).Word.WithMode(randomizer.NoAdjacentRepeats)
 	if got := w.String(randomizer.DecimalAlphabet, 6); got != "989898" {
 		t.Fatalf("Decimal with all-one lanes = %q, want 989898", got)
 	}
@@ -547,7 +518,7 @@ func TestWordFixedProviderLanes(t *testing.T) {
 }
 
 func TestWordIndependentDefault(t *testing.T) {
-	w := randomizer.FromSource(fixedProvider(^uint64(0))).Word
+	w := randomizer.New(fixedProvider(^uint64(0))).Word
 	for _, tc := range []struct {
 		alphabet randomizer.Alphabet
 		want     string
@@ -579,16 +550,17 @@ func TestWordIndependentDefault(t *testing.T) {
 }
 
 func TestWordOverlappingDictionary(t *testing.T) {
+	type octets []byte
 	for _, mode := range []randomizer.WordMode{randomizer.IndependentSymbols, randomizer.NoAdjacentRepeats} {
-		for _, dictionary := range []string{"0123456789abcdef", "AABC", strings.Repeat("A", 511) + "B"} {
+		for _, dictionary := range []string{"0123456789abcdef", "AABC", strings.Repeat("A", 511) + "B", strings.Repeat("\x00\xff\xff\x80", 129)} {
 			seed := [32]byte{1, 2, 3}
-			first := randomizer.FromSource(rand.NewChaCha8(seed)).Word.WithMode(mode)
-			second := randomizer.FromSource(rand.NewChaCha8(seed)).Word.WithMode(mode)
-			storage := make([]byte, len(dictionary)+300)
+			first := randomizer.New(rand.NewChaCha8(seed)).Word.WithMode(mode)
+			second := randomizer.New(rand.NewChaCha8(seed)).Word.WithMode(mode)
+			storage := make(octets, len(dictionary)+300)
 			copy(storage, dictionary)
-			got := first.AppendCustomFromBytes(storage[:0], storage[:len(dictionary)], 257)
-			want := second.CustomBytesFromString(dictionary, 257)
-			if !bytes.Equal(got, want) {
+			got := first.AppendCustom(storage[:1], storage[:len(dictionary)], 257)
+			want := second.CustomBytes(dictionary, 257)
+			if len(got) != 258 || got[0] != dictionary[0] || &got[0] != &storage[0] || !bytes.Equal(got[1:], want) {
 				t.Fatalf("overlapping dictionary mode=%v size=%d changed sampling", mode, len(dictionary))
 			}
 		}
@@ -596,9 +568,9 @@ func TestWordOverlappingDictionary(t *testing.T) {
 }
 
 func TestWordDictionaryOwnership(t *testing.T) {
-	w := randomizer.FromSource(fixedProvider(^uint64(0))).Word
+	w := randomizer.New(fixedProvider(^uint64(0))).Word
 	dictionary := []byte("ABCD")
-	got := w.CustomFromBytes(dictionary, 32)
+	got := w.Custom(dictionary, 32)
 	for i := range dictionary {
 		dictionary[i] = 'X'
 	}
@@ -614,7 +586,7 @@ func TestWordDictionaryOwnership(t *testing.T) {
 }
 
 func TestWordWeightedIndependent(t *testing.T) {
-	w := randomizer.FromSource(rand.NewPCG(7, 11)).Word
+	w := randomizer.New(rand.NewPCG(7, 11)).Word
 	out := w.CustomBytes([]byte("AABC"), 100000)
 	var counts [256]int
 	for _, c := range out {
@@ -629,13 +601,13 @@ func TestWordWeightedIndependent(t *testing.T) {
 }
 
 func TestWordSharedGenerator(t *testing.T) {
-	w := randomizer.FromSource(rand.NewChaCha8([32]byte{42})).Word
+	w := randomizer.New(rand.NewChaCha8([32]byte{42})).Word
 	var group sync.WaitGroup
 	for range 16 {
 		group.Go(func() {
 			for range 64 {
 				var storage [64]byte
-				out := w.AppendCustomFromBytes(storage[:0], []byte("AABC"), len(storage))
+				out := w.AppendCustom(storage[:0], []byte("AABC"), len(storage))
 				if len(out) != len(storage) || !allInAlphabet(out, makeAlphabet("ABC")) {
 					t.Error("shared word generator produced invalid output")
 				}
@@ -679,6 +651,35 @@ func TestWordSecureBatches(t *testing.T) {
 	}
 }
 
+func TestWordLargeDictionaries(t *testing.T) {
+	type letters string
+	for _, w := range []randomizer.WordGenerator{randomizer.Word, randomizer.NewSecure().Word} {
+		for _, mode := range []randomizer.WordMode{randomizer.IndependentSymbols, randomizer.NoAdjacentRepeats} {
+			words := w.WithMode(mode)
+			for _, dictionary := range []string{
+				strings.Repeat("ABBC", 64) + "C",
+				strings.Repeat("ABB", 170) + "AB",
+				"BC" + strings.Repeat("A", 511),
+				strings.Repeat("\x00\xff", 257) + "C",
+			} {
+				allowed := makeAlphabet(dictionary)
+				for _, length := range []int{1, 2, 255, len(dictionary) - 1, len(dictionary), len(dictionary) + 1} {
+					var storage [1024]byte
+					storage[0] = '!'
+					for _, out := range [][]byte{
+						words.AppendCustom(storage[:1], letters(dictionary), length),
+						words.AppendCustom(storage[:1:1], []byte(dictionary), length),
+					} {
+						if len(out) != length+1 || out[0] != '!' || !allInAlphabet(out[1:], allowed) || mode == randomizer.NoAdjacentRepeats && hasAdjacentDuplicate(out[1:]) {
+							t.Fatalf("mode=%d dictionary=%d length=%d output=%x", mode, len(dictionary), length, out)
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
 func FuzzWordCustom(f *testing.F) {
 	for _, dictionary := range [][]byte{nil, []byte("A"), []byte("AABC"), {0, 1, 2, 255}, []byte(strings.Repeat("A", 300) + "BC")} {
 		f.Add(dictionary, uint16(64), false)
@@ -689,7 +690,7 @@ func FuzzWordCustom(f *testing.F) {
 			t.Skip()
 		}
 		length := int(requested % 513)
-		w := randomizer.FromSource(rand.NewPCG(1, 2)).Word
+		w := randomizer.New(rand.NewPCG(1, 2)).Word
 		if noAdjacent {
 			w = w.WithMode(randomizer.NoAdjacentRepeats)
 		}

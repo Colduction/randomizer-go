@@ -12,36 +12,36 @@ import (
 
 var performanceSources = []struct {
 	name string
-	new  func() *randomizer.Generator
+	new  func() *randomizer.Rand
 }{
-	{"Fast", randomizer.New},
-	{"Seeded", func() *randomizer.Generator { return randomizer.NewSeeded([32]byte{1}) }},
+	{"Fast", randomizer.NewFast},
+	{"Seeded", func() *randomizer.Rand { return randomizer.NewSeeded([32]byte{1}) }},
 	{"Secure", randomizer.NewSecure},
-	{"Reader", func() *randomizer.Generator {
-		return randomizer.FromReader(randv2.NewChaCha8([32]byte{1}))
+	{"Reader", func() *randomizer.Rand {
+		return randomizer.NewFromReader(randv2.NewChaCha8([32]byte{1}))
 	}},
-	{"CryptoReader", func() *randomizer.Generator {
-		return randomizer.FromReader(cryptorand.Reader)
+	{"CryptoReader", func() *randomizer.Rand {
+		return randomizer.NewFromReader(cryptorand.Reader)
 	}},
 }
 
-var constructedGenerator *randomizer.Generator
+var constructedRand *randomizer.Rand
 
-func BenchmarkGeneratorConstruction(b *testing.B) {
+func BenchmarkRandConstruction(b *testing.B) {
 	for _, tc := range []struct {
 		name string
-		new  func() *randomizer.Generator
+		new  func() *randomizer.Rand
 	}{
-		{"New", randomizer.New},
+		{"NewFast", randomizer.NewFast},
 		{"NewSecure", randomizer.NewSecure},
-		{"NewSeeded", func() *randomizer.Generator { return randomizer.NewSeeded([32]byte{1}) }},
-		{"FromSource", func() *randomizer.Generator { return randomizer.FromSource(randv2.NewPCG(1, 2)) }},
-		{"FromReader", func() *randomizer.Generator { return randomizer.FromReader(randv2.NewChaCha8([32]byte{1})) }},
+		{"NewSeeded", func() *randomizer.Rand { return randomizer.NewSeeded([32]byte{1}) }},
+		{"New", func() *randomizer.Rand { return randomizer.New(randv2.NewPCG(1, 2)) }},
+		{"NewFromReader", func() *randomizer.Rand { return randomizer.NewFromReader(randv2.NewChaCha8([32]byte{1})) }},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				constructedGenerator = tc.new()
+				constructedRand = tc.new()
 			}
 		})
 	}
@@ -56,7 +56,7 @@ func BenchmarkNumericBulk(b *testing.B) {
 				b.ReportAllocs()
 				b.SetBytes(int64(length * 8))
 				for b.Loop() {
-					g.FillUintInterval(out, uint64(0), uint64(1000))
+					g.FillRange(out, uint64(0), uint64(1000))
 				}
 				runtime.KeepAlive(out)
 			})
@@ -67,7 +67,7 @@ func BenchmarkNumericBulk(b *testing.B) {
 				b.SetBytes(int64(length * 8))
 				for b.Loop() {
 					for i := range out {
-						out[i] = g.UintInterval(uint64(0), uint64(1000))
+						out[i] = g.Range(uint64(0), uint64(1000))
 					}
 				}
 				runtime.KeepAlive(out)
@@ -84,7 +84,7 @@ func BenchmarkSourceWorkloads(b *testing.B) {
 				var sink uint64
 				b.ReportAllocs()
 				for b.Loop() {
-					sink = g.Uint[uint64]()
+					sink = g.Integer[uint64]()
 				}
 				runtime.KeepAlive(sink)
 			})
@@ -132,7 +132,7 @@ func BenchmarkSourceWorkloads(b *testing.B) {
 				}
 				b.ReportAllocs()
 				for b.Loop() {
-					g.Shuffle(out[:])
+					g.ShuffleSlice(out[:])
 				}
 			})
 			b.Run("Weighted256", func(b *testing.B) {
@@ -163,9 +163,40 @@ func BenchmarkParallelSources(b *testing.B) {
 			b.RunParallel(func(pb *testing.PB) {
 				var out [256]uint64
 				for pb.Next() {
-					g.FillUintInterval(out[:], uint64(0), uint64(1000))
+					g.FillRange(out[:], uint64(0), uint64(1000))
 				}
 				runtime.KeepAlive(out)
+			})
+		})
+	}
+}
+
+func BenchmarkMixed(b *testing.B) {
+	for _, source := range performanceSources {
+		b.Run(source.name, func(b *testing.B) {
+			g := source.new()
+			b.ReportAllocs()
+			b.RunParallel(func(pb *testing.PB) {
+				var (
+					values  [256]uint64
+					indices [65]int
+					buf     [64]byte
+					ip      [16]byte
+				)
+				for pb.Next() {
+					g.FillRange(values[:], 0, 1000)
+					if err := g.SampleIndices(indices[:], 1_000_000); err != nil {
+						b.Error(err)
+						return
+					}
+					out := g.Word.Append(buf[:0], randomizer.AlphaNumericAlphabet, 32)
+					out = g.Telecom.Append(out, randomizer.IMEI, randomizer.TelecomOptions{})
+					addr := g.Network.IP(ip[:0], randomizer.IPv6Global)
+					if len(out) != 47 || len(addr) != len(ip) || values[0] >= 1000 || uint(indices[0]) >= 1_000_000 {
+						b.Error("invalid mixed workload output")
+						return
+					}
+				}
 			})
 		})
 	}
@@ -179,7 +210,7 @@ func BenchmarkNumericPacked(b *testing.B) {
 				var out [256]byte
 				b.ReportAllocs()
 				for b.Loop() {
-					g.FillUint(out[:])
+					g.Fill(out[:])
 				}
 			})
 			b.Run("Uint8/Scalar", func(b *testing.B) {
@@ -187,7 +218,7 @@ func BenchmarkNumericPacked(b *testing.B) {
 				b.ReportAllocs()
 				for b.Loop() {
 					for i := range out {
-						out[i] = g.Uint[uint8]()
+						out[i] = g.Integer[uint8]()
 					}
 				}
 				runtime.KeepAlive(out)

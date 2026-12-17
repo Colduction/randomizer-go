@@ -161,8 +161,16 @@ func TestNetworkHardwareBluetooth(t *testing.T) {
 			t.Fatalf("Hardware(HardwareBluetoothRPA) = %x, want top bits 01", rpa)
 		}
 	}
-	if got := randomizer.Network.Hardware(nil, randomizer.HardwareBluetoothRPA, randomizer.HardwareOptions{IRK: []byte{1, 2, 3}}); got != nil {
-		t.Fatalf("Hardware(HardwareBluetoothRPA) with short IRK = %x, want nil", got)
+	g := randomizer.New(newSeqProvider(t))
+	for size := range 34 {
+		if size == 16 {
+			continue
+		}
+		dst := bytes.Repeat([]byte{0xa5}, 6)
+		options := randomizer.HardwareOptions{IRK: make([]byte, size)}
+		if got := g.Network.Hardware(dst[:0], randomizer.HardwareBluetoothRPA, options); got != nil || !bytes.Equal(dst, bytes.Repeat([]byte{0xa5}, 6)) {
+			t.Fatalf("Hardware(HardwareBluetoothRPA) with IRK length %d = %x, dst %x", size, got, dst)
+		}
 	}
 }
 
@@ -179,7 +187,7 @@ func TestNetworkHardwareBluetoothRejection(t *testing.T) {
 	}
 	irk := []byte{0xec, 0x02, 0x34, 0xa3, 0x57, 0xc8, 0xad, 0x05, 0x34, 0x10, 0x10, 0xa6, 0x0a, 0x39, 0x7d, 0x9b}
 	for _, tc := range cases {
-		g := randomizer.FromSource(newSeqProvider(t, tc.seq...))
+		g := randomizer.New(newSeqProvider(t, tc.seq...))
 		got := g.Network.Hardware(nil, tc.kind, randomizer.HardwareOptions{IRK: irk})
 		if !bytes.Equal(got, tc.want) {
 			t.Fatalf("Hardware(%d) = %x, want %x", tc.kind, got, tc.want)
@@ -191,7 +199,7 @@ func TestNetworkHardwareBluetoothOverlappingKeys(t *testing.T) {
 	var group sync.WaitGroup
 	for i := range 4 {
 		group.Go(func() {
-			g := randomizer.FromSource(fixedProvider(0x308194))
+			g := randomizer.New(fixedProvider(0x308194))
 			var key [16]byte
 			key[15] = byte(i)
 			want := g.Network.Hardware(nil, randomizer.HardwareBluetoothRPA, randomizer.HardwareOptions{IRK: key[:]})

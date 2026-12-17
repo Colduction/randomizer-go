@@ -10,7 +10,7 @@ import (
 	"testing"
 )
 
-func entropyFill(g *Generator, dst []uint64, bound uint64, batched bool) {
+func entropyFill(g *Rand, dst []uint64, bound uint64, batched bool) {
 	if bound <= 1 {
 		clear(dst)
 		return
@@ -51,7 +51,7 @@ func entropyFill(g *Generator, dst []uint64, bound uint64, batched bool) {
 	}
 }
 
-func entropyShuffle(g *Generator, values []int) {
+func entropyShuffle(g *Rand, values []int) {
 	if len(values) < 2 {
 		return
 	}
@@ -60,7 +60,7 @@ func entropyShuffle(g *Generator, values []int) {
 	shuffleRecycled(values, s.provider)
 }
 
-func entropyDirectShuffle(g *Generator, values []int) {
+func entropyDirectShuffle(g *Rand, values []int) {
 	s := openProvider(g.source())
 	defer s.close()
 	shuffleDirect(values, s.provider)
@@ -271,7 +271,7 @@ func TestEntropyRecyclerOperations(t *testing.T) {
 			}
 		}
 	}
-	g := newGenerator(&samplingScript{})
+	g := newRand(&samplingScript{})
 	var values [3]uint64
 	entropyFill(g, values[:], 1, false)
 	entropyFill(g, values[:], 1, true)
@@ -280,8 +280,8 @@ func TestEntropyRecyclerOperations(t *testing.T) {
 
 func TestEntropyRecyclerReducesSourceWords(t *testing.T) {
 	for _, batched := range []bool{false, true} {
-		source := &entropyCountProvider{provider: FromSource(rand.NewPCG(1, 2)).provider}
-		g := newGenerator(source)
+		source := &entropyCountProvider{provider: New(rand.NewPCG(1, 2)).provider}
+		g := newRand(source)
 		var values [4096]uint64
 		entropyFill(g, values[:], 1000, batched)
 		if source.calls >= uint64(len(values)) {
@@ -297,17 +297,17 @@ func BenchmarkEntropyUniform(b *testing.B) {
 				b.Run(fmt.Sprint(bound), func(b *testing.B) {
 					for _, algorithm := range []string{"production", "recycle43", "recycle44"} {
 						b.Run(algorithm, func(b *testing.B) {
-							g := New()
+							g := NewFast()
 							if mode == "secure" {
 								g = NewSecure()
 							}
 							values := make([]uint64, 1024)
-							counted := &entropyCountProvider{provider: FromSource(rand.NewPCG(1, 2)).provider}
-							counter := newGenerator(counted)
+							counted := &entropyCountProvider{provider: New(rand.NewPCG(1, 2)).provider}
+							counter := newRand(counted)
 							for range 32 {
 								switch algorithm {
 								case "production":
-									counter.FillUintInterval(values, uint64(0), bound)
+									counter.FillRange(values, uint64(0), bound)
 								case "recycle43":
 									entropyFill(counter, values, bound, false)
 								case "recycle44":
@@ -318,7 +318,7 @@ func BenchmarkEntropyUniform(b *testing.B) {
 							for b.Loop() {
 								switch algorithm {
 								case "production":
-									g.FillUintInterval(values, uint64(0), bound)
+									g.FillRange(values, uint64(0), bound)
 								case "recycle43":
 									entropyFill(g, values, bound, false)
 								case "recycle44":
@@ -342,7 +342,7 @@ func BenchmarkEntropyShuffle(b *testing.B) {
 				b.Run(fmt.Sprint(count), func(b *testing.B) {
 					for _, algorithm := range []string{"direct", "recycle43"} {
 						b.Run(algorithm, func(b *testing.B) {
-							g := New()
+							g := NewFast()
 							if mode == "secure" {
 								g = NewSecure()
 							}
@@ -350,8 +350,8 @@ func BenchmarkEntropyShuffle(b *testing.B) {
 							for i := range values {
 								values[i] = i
 							}
-							counted := &entropyCountProvider{provider: FromSource(rand.NewPCG(1, 2)).provider}
-							counter := newGenerator(counted)
+							counted := &entropyCountProvider{provider: New(rand.NewPCG(1, 2)).provider}
+							counter := newRand(counted)
 							for range 32 {
 								if algorithm == "direct" {
 									entropyDirectShuffle(counter, values)

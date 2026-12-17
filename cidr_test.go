@@ -65,7 +65,7 @@ func TestNetworkPrefixBits(t *testing.T) {
 			}
 			want := netip.PrefixFrom(base, bits).Masked()
 			r := bytes.NewReader(raw[:])
-			g := randomizer.FromReader(r)
+			g := randomizer.NewFromReader(r)
 			consumed := (bits + 63) / 64 * 8
 			prefix := g.Network.Prefix(kind, uint8(length))
 			if prefix != want || len(raw)-r.Len() != consumed {
@@ -94,13 +94,13 @@ func TestNetworkHostBits(t *testing.T) {
 				}
 				count := (base.BitLen() - bits + 63) / 64
 				src := newSeqProvider(t, word, word)
-				g := randomizer.FromSource(src)
+				g := randomizer.New(src)
 				got := g.Network.AddrIn(prefix)
 				if !slices.Equal(got.AsSlice(), want) || src.i != count {
 					t.Fatalf("AddrIn(%v) = %v, took %d words, want %v and %d words", prefix, got, src.i, net.IP(want), count)
 				}
 				src = newSeqProvider(t, word, word)
-				gotIP := randomizer.FromSource(src).Network.IPInCIDR(nil, network)
+				gotIP := randomizer.New(src).Network.IPInCIDR(nil, network)
 				if !slices.Equal(gotIP, want) || src.i != count {
 					t.Fatalf("IPInCIDR(%v) = %v, took %d words, want %v and %d words", network, gotIP, src.i, net.IP(want), count)
 				}
@@ -187,7 +187,7 @@ func BenchmarkNetworkIPInCIDR6(b *testing.B) {
 }
 
 func TestNetworkIPInCIDRMappedIPv4(t *testing.T) {
-	g := randomizer.FromSource(fixedProvider(0x0123456789abcdef))
+	g := randomizer.New(fixedProvider(0x0123456789abcdef))
 	for _, address := range []net.IP{{10, 1, 2, 3}, net.ParseIP("::ffff:10.1.2.3")} {
 		for _, mask := range []net.IPMask{net.CIDRMask(0, 32), net.CIDRMask(24, 32), net.CIDRMask(0, 128), net.CIDRMask(80, 128), net.CIDRMask(120, 128), net.CIDRMask(128, 128)} {
 			network := &net.IPNet{IP: address, Mask: mask}
@@ -200,7 +200,7 @@ func TestNetworkIPInCIDRMappedIPv4(t *testing.T) {
 }
 
 func TestNetworkConcurrentIPv6(t *testing.T) {
-	for _, g := range []*randomizer.Generator{randomizer.NewSecure(), randomizer.NewSeeded([32]byte{1})} {
+	for _, g := range []*randomizer.Rand{randomizer.NewSecure(), randomizer.NewSeeded([32]byte{1})} {
 		var group sync.WaitGroup
 		for range 4 {
 			group.Go(func() {

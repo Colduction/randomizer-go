@@ -72,7 +72,7 @@ func (g NetworkGenerator) fillPrefix(ip []byte, kind CIDRKind, length uint8) {
 	hiMask, loMask := ipv6Mask(length)
 	hi &= hiMask
 	if len(ip) == net.IPv4len {
-		putIPv4(ip, uint32(hi>>32))
+		binary.BigEndian.PutUint32(ip, uint32(hi>>32))
 		return
 	}
 	binary.BigEndian.PutUint64(ip, hi)
@@ -81,7 +81,7 @@ func (g NetworkGenerator) fillPrefix(ip []byte, kind CIDRKind, length uint8) {
 
 func fillCIDRMask(mask []byte, bits uint8) {
 	if len(mask) == net.IPv4len {
-		putIPv4(mask, ^uint32(0)<<(32-bits))
+		binary.BigEndian.PutUint32(mask, ^uint32(0)<<(32-bits))
 		return
 	}
 	hi, lo := ipv6Mask(bits)
@@ -107,7 +107,7 @@ func (g NetworkGenerator) CIDR(kind CIDRKind, bits uint8) *net.IPNet {
 // A nil network, invalid address, or noncontiguous mask returns nil without changing the destination.
 // Source address and mask storage may overlap the destination. IPv4-mapped
 // source addresses produce 4-byte IPv4 results. Network and broadcast addresses
-// remain eligible; every address in the prefix is equally likely.
+// remain eligible. Every address in the prefix is equally likely.
 func (g NetworkGenerator) IPInCIDR(dst []byte, ipNet *net.IPNet) net.IP {
 	if ipNet == nil {
 		return nil
@@ -139,7 +139,7 @@ func (g NetworkGenerator) IPInCIDR(dst []byte, ipNet *net.IPNet) net.IP {
 	if ip4 := ipNet.IP.To4(); ip4 != nil {
 		host := g.hostIPv4(binary.BigEndian.Uint32(ip4), uint32(loMask))
 		b := fixedBytes(dst, net.IPv4len)
-		putIPv4(b, host)
+		binary.BigEndian.PutUint32(b, host)
 		return net.IP(b)
 	}
 	ip6 := ipNet.IP.To16()

@@ -14,12 +14,12 @@ import (
 
 func assertWeightedMass(t testing.TB, weights []uint64, table *Weighted) {
 	t.Helper()
-	if len(table.thresholds) != len(weights) || len(table.aliases) != len(weights) {
+	if len(table.columns) != len(weights) {
 		t.Fatalf("table lengths differ from weight count %d", len(weights))
 	}
 	mass := make([]big.Int, len(weights))
-	for column, threshold := range table.thresholds {
-		alias := table.aliases[column]
+	for column, entry := range table.columns {
+		threshold, alias := entry.threshold, entry.alias
 		if threshold > table.total || alias < 0 || alias >= len(weights) {
 			t.Fatalf("invalid column %d: threshold=%d alias=%d total=%d", column, threshold, alias, table.total)
 		}
@@ -66,6 +66,8 @@ func TestWeightedExactMass(t *testing.T) {
 		{math.MaxUint64 - 2, 0, 1, 1},
 		{1 << 63, 1 << 62, 1<<62 - 1},
 		{1, math.MaxUint64 - 1},
+		{math.MaxUint64/3 - 1, math.MaxUint64 / 3, math.MaxUint64/3 + 1},
+		{0, 0, 1 << 62, 1 << 62, 1 << 62, 1<<62 - 1},
 	} {
 		table, err := NewWeighted(weights)
 		if err != nil {
@@ -133,7 +135,7 @@ func TestWeightedExhaustiveDraws(t *testing.T) {
 				product := uint64(len(weights)) * table.total
 				pair := uint64(column)*table.total + coin
 				packed := &samplingScript{words: []uint64{wordForChoice(pair, product)}}
-				index := table.Index(newGenerator(packed))
+				index := table.Index(newRand(packed))
 				if index != want || packed.next > 1 {
 					t.Fatalf("pair (%d,%d) for %v = %d, want %d in at most one word", column, coin, weights, index, want)
 				}
@@ -186,7 +188,7 @@ func TestWeightedForcedRejection(t *testing.T) {
 		t.Fatal(err)
 	}
 	source := &samplingScript{words: []uint64{0, wordForChoice(0, 3), 0, math.MaxUint64}}
-	if got := table.Index(newGenerator(source)); got != 2 || source.next != 4 {
+	if got := table.Index(newRand(source)); got != 2 || source.next != 4 {
 		t.Fatalf("rejection draw gives %d after %d words", got, source.next)
 	}
 }
@@ -200,7 +202,7 @@ func TestWeightedReaderDraws(t *testing.T) {
 	binary.LittleEndian.PutUint64(data, wordForChoice(0, 3))
 	binary.LittleEndian.PutUint64(data[8:], math.MaxUint64)
 	reader := bytes.NewReader(data)
-	if got := table.Index(FromReader(reader)); got != 2 || reader.Len() != 0 {
+	if got := table.Index(NewFromReader(reader)); got != 2 || reader.Len() != 0 {
 		t.Fatalf("draw %d with %d bytes left", got, reader.Len())
 	}
 }
@@ -218,7 +220,7 @@ func TestWeightedPairBoundary(t *testing.T) {
 		if total == 1<<59 {
 			want, draws = 0, 1
 		}
-		if got := table.Index(FromSource(source)); got != want || source.next != draws {
+		if got := table.Index(New(source)); got != want || source.next != draws {
 			t.Fatalf("total %d: index %d after %d words, want %d after %d", total, got, source.next, want, draws)
 		}
 	}
@@ -231,7 +233,7 @@ func TestWeightedDeterministicColumns(t *testing.T) {
 			t.Fatal(err)
 		}
 		source := &samplingScript{words: []uint64{0}}
-		if got := table.Index(FromSource(source)); weights[got] == 0 || source.next != 1 {
+		if got := table.Index(New(source)); weights[got] == 0 || source.next != 1 {
 			t.Fatalf("weights %v: got %d after %d draws", weights, got, source.next)
 		}
 	}
@@ -269,7 +271,7 @@ func TestWeightedAllocs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := single.Index(newGenerator(&samplingScript{})); got != 0 {
+	if got := single.Index(newRand(&samplingScript{})); got != 0 {
 		t.Fatalf("singleton draw = %d", got)
 	}
 }
@@ -343,7 +345,7 @@ func BenchmarkWeightedIndex(b *testing.B) {
 			}
 			for _, mode := range []string{"default", "seeded", "secure"} {
 				b.Run(mode, func(b *testing.B) {
-					var g *Generator
+					var g *Rand
 					switch mode {
 					case "seeded":
 						g = NewSeeded([32]byte{1})

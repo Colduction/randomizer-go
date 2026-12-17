@@ -3,6 +3,7 @@ package randomizer
 import (
 	"math/bits"
 	"math/rand/v2"
+	"reflect"
 	"slices"
 	"unsafe"
 )
@@ -22,9 +23,13 @@ const (
 
 // WordGenerator generates byte-oriented random words from a bound source.
 // Its zero value uses the fast package source and [IndependentSymbols].
-// Values may be shared concurrently; use [Generator.Word] to select another source.
-// Custom dictionary positions have equal weight; repeated bytes increase their weight.
+// Values may be shared concurrently. Use [Rand.Word] to select another source.
+// Custom dictionary positions have equal weight. Repeated bytes increase their weight.
 // Lengths count bytes, and custom dictionaries are not interpreted as UTF-8.
+// Batches with non-power-of-two bounds use Algorithm 2 of Brackett-Rozinsky and Lemire (2025),
+// [Batched Ranged Random Integer Generation]. A rejected batch contributes no symbols.
+//
+// [Batched Ranged Random Integer Generation]: https://arxiv.org/abs/2408.06213
 type WordGenerator struct {
 	provider provider
 	mode     WordMode
@@ -176,58 +181,55 @@ func (w WordGenerator) Append(dst []byte, alphabet Alphabet, length int) []byte 
 }
 
 // Custom returns a random string drawn from the weighted dictionary positions.
+// The dictionary may be a string or byte slice. It is neither retained nor modified.
 // Empty dictionaries and nonpositive lengths return an empty string.
 // Under [NoAdjacentRepeats], a dictionary with one distinct byte cannot
 // produce more than one byte and returns an empty string for longer requests.
-func (w WordGenerator) Custom(dictionary string, length int) string {
-	out := appendCustom(w, nil, dictionary, length)
-	return unsafe.String(unsafe.SliceData(out), len(out))
-}
-
-// CustomFromBytes behaves like [WordGenerator.Custom] for a byte dictionary.
-// The dictionary is not retained or modified.
-func (w WordGenerator) CustomFromBytes(dictionary []byte, length int) string {
-	out := appendCustom(w, nil, dictionary, length)
+func (w WordGenerator) Custom[S ~string | ~[]byte](dictionary S, length int) string {
+	out := w.AppendCustom(nil, dictionary, length)
 	return unsafe.String(unsafe.SliceData(out), len(out))
 }
 
 // CustomBytes behaves like [WordGenerator.Custom] and returns newly owned bytes.
 // Requests that cannot produce a word return nil.
-func (w WordGenerator) CustomBytes(dictionary []byte, length int) []byte {
-	return appendCustom(w, nil, dictionary, length)
-}
-
-// CustomBytesFromString behaves like [WordGenerator.CustomBytes] for a string dictionary.
-func (w WordGenerator) CustomBytesFromString(dictionary string, length int) []byte {
-	return appendCustom(w, nil, dictionary, length)
+func (w WordGenerator) CustomBytes[S ~string | ~[]byte](dictionary S, length int) []byte {
+	return w.AppendCustom(nil, dictionary, length)
 }
 
 // AppendCustom appends random bytes without changing the existing prefix.
 // Requests rejected by [WordGenerator.Custom] leave the destination unchanged.
-// It allocates only when the destination lacks capacity.
-func (w WordGenerator) AppendCustom(dst []byte, dictionary string, length int) []byte {
-	return appendCustom(w, dst, dictionary, length)
-}
-
-// AppendCustomFromBytes behaves like [WordGenerator.AppendCustom] for a byte dictionary.
-// Dictionary and destination may overlap; sampling uses the original dictionary.
-// The dictionary is not retained.
-func (w WordGenerator) AppendCustomFromBytes(dst []byte, dictionary []byte, length int) []byte {
-	return appendCustom(w, dst, dictionary, length)
-}
-
-func appendCustom[S ~string | ~[]byte](w WordGenerator, dst []byte, dictionary S, length int) []byte {
+// It allocates only when the destination lacks capacity. A byte dictionary
+// may overlap the destination. Sampling uses the original dictionary contents
+// and does not retain the dictionary.
+func (w WordGenerator) AppendCustom[S ~string | ~[]byte](dst []byte, dictionary S, length int) []byte {
 	if length <= 0 || len(dictionary) == 0 {
 		return dst
 	}
 	var (
-		snapshot [256]byte
-		offsets  [257]uint64
-		distinct int
+		snapshot           [256]byte
+		offsets            [257]uint64
+		distinct, accepted int
 	)
 	counts := offsets[1:]
 	large := len(dictionary) > len(snapshot)
 	if large {
+		_, secure := w.provider.(cryptoProvider)
+		if (w.provider == nil || secure) && (length > cap(dst)-len(dst) || reflect.TypeFor[S]().Kind() == reflect.String) {
+			var direct bool
+			if w.mode == NoAdjacentRepeats {
+				direct = length < len(dictionary) && string(dictionary[2:dictionaryBlock]) != string(dictionary[:dictionaryBlock-2])
+			} else {
+				direct = string(dictionary[1:]) != string(dictionary[:len(dictionary)-1])
+			}
+			if direct {
+				dst = slices.Grow(dst, length)
+				out := dst[len(dst) : len(dst)+length]
+				accepted = fillDirect(out, dictionary, w.mode, providerOrDefault(w.provider))
+				if accepted == length {
+					return dst[:len(dst)+length]
+				}
+			}
+		}
 		countBytes(dictionary, counts)
 	} else {
 		copy(snapshot[:], dictionary)
@@ -284,7 +286,7 @@ func appendCustom[S ~string | ~[]byte](w WordGenerator, dst []byte, dictionary S
 	case indexed:
 		fillIndexed(out, &snapshot, &offsets, session.provider)
 	case compact:
-		fillWeighted(out, snapshot[:distinct], counts[:distinct], w.mode == NoAdjacentRepeats, session.provider)
+		fillWeighted(out, snapshot[:distinct], offsets[:distinct+1], w.mode == NoAdjacentRepeats, accepted, session.provider)
 	case w.mode == NoAdjacentRepeats:
 		fillBatchedNoRepeat(out, snapshot[:len(dictionary)], session.provider)
 	default:
@@ -293,17 +295,35 @@ func appendCustom[S ~string | ~[]byte](w WordGenerator, dst []byte, dictionary S
 	return dst
 }
 
+func fillDirect[S ~string | ~[]byte](out []byte, dictionary S, mode WordMode, p provider) int {
+	fillIndependent(out, dictionary, p)
+	if mode == IndependentSymbols {
+		return len(out)
+	}
+	accepted := len(slices.Compact(out))
+	if accepted < len(out) {
+		fillIndependent(out[accepted:], dictionary, p)
+		accepted += len(slices.Compact(out[accepted-1:])) - 1
+	}
+	return accepted
+}
+
+const dictionaryBlock = 256
+
 func countBytes[S ~string | ~[]byte](dictionary S, counts []uint64) {
-	const block = 256
-	for len(dictionary) >= block {
-		if string(dictionary[1:block]) == string(dictionary[:block-1]) {
-			counts[dictionary[0]] += block
+	for len(dictionary) >= dictionaryBlock {
+		if string(dictionary[2:dictionaryBlock]) == string(dictionary[:dictionaryBlock-2]) {
+			counts[dictionary[0]] += dictionaryBlock / 2
+			counts[dictionary[1]] += dictionaryBlock / 2
 		} else {
-			for i := range block {
+			for i := 0; i < dictionaryBlock; i += 4 {
 				counts[dictionary[i]]++
+				counts[dictionary[i+1]]++
+				counts[dictionary[i+2]]++
+				counts[dictionary[i+3]]++
 			}
 		}
-		dictionary = dictionary[block:]
+		dictionary = dictionary[dictionaryBlock:]
 	}
 	for i := range len(dictionary) {
 		counts[dictionary[i]]++
@@ -322,44 +342,50 @@ func fillIndependent[S ~string | ~[]byte](out []byte, dictionary S, p provider) 
 			if fast {
 				x = rand.Uint64()
 			} else if secure != nil {
-				x = secure.next(1 + (len(out)-1-i)/batch)
+				x = secure.nextBatch(len(out)-i, batch)
 			} else {
 				x = p.Uint64()
 			}
 			end := i + min(batch, len(out)-i)
-			for ; i < end; i++ {
+			for ; i < end-1; i += 2 {
 				out[i] = dictionary[x&(n-1)]
 				x >>= shift & 63
+				out[i+1] = dictionary[x&(n-1)]
+				x >>= shift & 63
+			}
+			if i < end {
+				out[i] = dictionary[x&(n-1)]
+				i++
 			}
 		}
 		return
 	}
-	spec := batchSpecs[n]
+	spec := intervalBatch(n)
 	batch := int(spec.k)
-	for i := 0; i < len(out); {
+	for len(out) > 0 {
 		var lo uint64
 		if fast {
 			lo = rand.Uint64()
 		} else if secure != nil {
-			lo = secure.next(1 + (len(out)-1-i)/batch)
+			lo = secure.nextBatch(len(out), batch)
 		} else {
 			lo = p.Uint64()
 		}
-		end := i + min(batch, len(out)-i)
-		j := i
-		for ; j < end-1; j += 2 {
+		chunk := out[:min(batch, len(out))]
+		var j int
+		for ; j < len(chunk)-1; j += 2 {
 			hi, rest := bits.Mul64(lo, n)
-			out[j] = dictionary[hi]
+			chunk[j] = dictionary[hi]
 			hi, lo = bits.Mul64(rest, n)
-			out[j+1] = dictionary[hi]
+			chunk[j+1] = dictionary[hi]
 		}
-		if j < end {
+		if j < len(chunk) {
 			var hi uint64
 			hi, lo = bits.Mul64(lo, n)
-			out[j] = dictionary[hi]
+			chunk[j] = dictionary[hi]
 		}
-		if spec.accept(lo, n, end-i) {
-			i = end
+		if spec.accept(lo, n, len(chunk)) {
+			out = out[len(chunk):]
 		}
 	}
 }
@@ -376,10 +402,6 @@ func (s batchSpec) accept(lo, n uint64, k int) bool {
 		prod *= n
 	}
 	return lo >= prod || lo >= -prod%prod
-}
-
-func skipPast(idx, lastIdx uint64) uint64 {
-	return uint64(int64(lastIdx-1-idx)>>63) & 1
 }
 
 func alternate(out []byte, next byte) {
@@ -410,25 +432,27 @@ func fillBatchedNoRepeat[S ~string | ~[]byte](out []byte, dictionary S, p provid
 	}
 	n--
 	_, fast := p.(fastProvider)
-	for i := 1; i < len(out); {
+	out = out[1:]
+	for len(out) > 0 {
 		var lo uint64
 		if fast {
 			lo = rand.Uint64()
 		} else if secure != nil {
-			lo = secure.next(1 + (len(out)-1-i)/batch)
+			lo = secure.nextBatch(len(out), batch)
 		} else {
 			lo = p.Uint64()
 		}
-		end := i + min(batch, len(out)-i)
+		chunk := out[:min(batch, len(out))]
 		saved := lastIdx
-		for j := i; j < end; j++ {
+		for j := range chunk {
 			var hi uint64
 			hi, lo = bits.Mul64(lo, n)
-			lastIdx = hi + skipPast(hi, lastIdx)
-			out[j] = dictionary[lastIdx]
+			_, borrow := bits.Sub64(hi, lastIdx, 0)
+			lastIdx = hi + 1 - borrow
+			chunk[j] = dictionary[lastIdx]
 		}
-		if spec.accept(lo, n, end-i) {
-			i = end
+		if spec.accept(lo, n, len(chunk)) {
+			out = out[len(chunk):]
 		} else {
 			lastIdx = saved
 		}
@@ -436,21 +460,19 @@ func fillBatchedNoRepeat[S ~string | ~[]byte](out []byte, dictionary S, p provid
 }
 
 func cumulativeIndex(cumulative []uint64, rank uint64) int {
-	low, high := 0, len(cumulative)
-	for low < high {
-		mid := int(uint(low+high) >> 1)
-		if cumulative[mid] <= rank {
-			low = mid + 1
-		} else {
-			high = mid
-		}
+	var low int
+	for width := len(cumulative); width > 1; {
+		half := width / 2
+		_, borrow := bits.Sub64(rank, cumulative[low+half-1], 0)
+		low += half & (int(borrow) - 1)
+		width -= half
 	}
 	return low
 }
 
 func fillIndexed(out []byte, dictionary *[256]byte, offsets *[257]uint64, p provider) {
-	secure := secureWordBuffer(p)
 	total := offsets[256]
+	secure := secureWordBuffer(p)
 	last := dictionary[uniformUint64n(total, p)]
 	out[0] = last
 	for i := 1; i < len(out); i++ {
@@ -463,16 +485,24 @@ func fillIndexed(out []byte, dictionary *[256]byte, offsets *[257]uint64, p prov
 			x = p.Uint64()
 		}
 		rank := boundedFrom(x, total-weight, p)
-		rank += weight * skipPast(rank, start)
+		_, borrow := bits.Sub64(rank, start, 0)
+		rank += weight & (borrow - 1)
 		last = dictionary[rank]
 		out[i] = last
 	}
 }
 
-func fillWeighted(out, dictionary []byte, cumulative []uint64, noAdjacent bool, p provider) {
+func fillWeighted(out, dictionary []byte, offsets []uint64, noAdjacent bool, accepted int, p provider) {
+	cumulative := offsets[1:]
 	total := cumulative[len(cumulative)-1]
-	last := cumulativeIndex(cumulative, uniformUint64n(total, p))
-	out[0] = dictionary[last]
+	var last int
+	if accepted > 0 {
+		out = out[accepted-1:]
+		last = slices.Index(dictionary, out[0])
+	} else {
+		last = cumulativeIndex(cumulative, uniformUint64n(total, p))
+		out[0] = dictionary[last]
+	}
 	if noAdjacent && len(dictionary) == 2 {
 		alternate(out, dictionary[last^1])
 		return
@@ -481,9 +511,7 @@ func fillWeighted(out, dictionary []byte, cumulative []uint64, noAdjacent bool, 
 	for i := 1; i < len(out); i++ {
 		var start, weight uint64
 		if noAdjacent {
-			if last > 0 {
-				start = cumulative[last-1]
-			}
+			start = offsets[last]
 			weight = cumulative[last] - start
 		}
 		var x uint64
@@ -493,7 +521,7 @@ func fillWeighted(out, dictionary []byte, cumulative []uint64, noAdjacent bool, 
 			x = p.Uint64()
 		}
 		rank := boundedFrom(x, total-weight, p)
-		if noAdjacent && rank >= start {
+		if rank >= start {
 			rank += weight
 		}
 		last = cumulativeIndex(cumulative, rank)

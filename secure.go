@@ -21,10 +21,25 @@ func secureWordBuffer(p provider) *secureWords {
 }
 
 func (s *secureWords) next(remaining int) uint64 {
+	return s.nextBatch(remaining, 1)
+}
+
+func (s *secureWords) nextBatch(remaining, batch int) uint64 {
 	if s.unread == 0 {
-		s.unread = min(remaining, len(s.buf)/8) * 8
-		rand.Read(s.buf[len(s.buf)-s.unread:])
+		s.refill(remaining, batch)
 	}
+	return s.take()
+}
+
+func (s *secureWords) refill(remaining, batch int) {
+	if batch > 1 {
+		remaining = 1 + (remaining-1)/batch
+	}
+	s.unread = min(remaining, len(s.buf)/8) * 8
+	rand.Read(s.buf[len(s.buf)-s.unread:])
+}
+
+func (s *secureWords) take() uint64 {
 	start := len(s.buf) - s.unread
 	s.unread -= 8
 	return binary.LittleEndian.Uint64(s.buf[start:])

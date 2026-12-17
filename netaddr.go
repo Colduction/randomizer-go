@@ -7,19 +7,16 @@ import (
 )
 
 // Addr returns a random address of the selected kind as a [netip.Addr].
-// It allocates nothing.
+// Unknown kinds produce [IPv4Any]. It allocates nothing.
 func (g NetworkGenerator) Addr(kind IPKind) netip.Addr {
-	var buf [net.IPv6len]byte
-	b := buf[:ipLen(kind)]
-	if g.provider == nil {
-		fillIP(b, kind, fastProvider{})
-	} else {
-		g.fillIP(b, kind)
+	if isIPv6(kind) {
+		var b [net.IPv6len]byte
+		g.fillIPv6(&b, kind)
+		return netip.AddrFrom16(b)
 	}
-	if len(b) == net.IPv4len {
-		return netip.AddrFrom4([net.IPv4len]byte(b))
-	}
-	return netip.AddrFrom16(buf)
+	var b [net.IPv4len]byte
+	g.fillIPv4(&b, kind)
+	return netip.AddrFrom4(b)
 }
 
 // Prefix returns a random network prefix as a [netip.Prefix].
@@ -49,7 +46,7 @@ func (g NetworkGenerator) AddrIn(prefix netip.Prefix) netip.Addr {
 	}
 	if addr.Is4() {
 		base := addr.As4()
-		putIPv4(base[:], g.hostIPv4(binary.BigEndian.Uint32(base[:]), ^uint32(0)<<(32-bits)))
+		binary.BigEndian.PutUint32(base[:], g.hostIPv4(binary.BigEndian.Uint32(base[:]), ^uint32(0)<<(32-bits)))
 		return netip.AddrFrom4(base)
 	}
 	base := addr.As16()

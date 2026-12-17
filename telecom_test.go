@@ -41,7 +41,7 @@ func TestTelecomLuhnVector(t *testing.T) {
 	if len(got) != 15 || !strings.HasPrefix(got, "49015420") || !luhnValid(got) {
 		t.Fatalf("IMEI with TAC = %q, want 15 Luhn-valid digits", got)
 	}
-	g := randomizer.FromSource(fixedProvider(323751))
+	g := randomizer.New(fixedProvider(323751))
 	if got := g.Telecom.String(randomizer.IMEI, randomizer.TelecomOptions{TAC: "49015420"}); got != "490154203237518" || !luhnValid(got) {
 		t.Fatalf("GSMA sample = %q, want 490154203237518", got)
 	}
@@ -49,12 +49,38 @@ func TestTelecomLuhnVector(t *testing.T) {
 
 func TestTelecomDigitPairs(t *testing.T) {
 	for pair := range 100 {
-		g := randomizer.FromSource(fixedProvider(pair * 10101))
+		g := randomizer.New(fixedProvider(pair * 10101))
 		out := g.Telecom.String(randomizer.IMEISV, randomizer.TelecomOptions{Test: true, SVN: "98"})
 		want := "00" + strings.Repeat(fmt.Sprintf("%02d", pair), 6) + "98"
 		if out != want {
 			t.Fatalf("pair %02d produced %q, want %q", pair, out, want)
 		}
+		imei := g.Telecom.String(randomizer.IMEI, randomizer.TelecomOptions{Test: true})
+		if len(imei) != 15 || imei[:14] != want[:14] || !luhnValid(imei) {
+			t.Fatalf("pair %02d produced invalid IMEI %q", pair, imei)
+		}
+		serial := strings.Repeat(fmt.Sprintf("%02d", pair), 8)
+		source := randomizer.New(fixedProvider(uint64(pair) * 101010101010101))
+		for length := 18; length <= 20; length++ {
+			for size := 3; size <= 7; size++ {
+				iin := "8999999"[:size]
+				options := randomizer.TelecomOptions{IIN: iin, Length: length}
+				got := source.Telecom.String(randomizer.ICCID, options)
+				digits := length - size - 1
+				if len(got) != length || got[:length-1] != iin+serial[len(serial)-digits:] || !luhnValid(got) {
+					t.Fatalf("ICCID(%+v, pair %02d) = %q", options, pair, got)
+				}
+			}
+		}
+	}
+}
+
+func TestTelecomIMEISourceConsumption(t *testing.T) {
+	source := newSeqProvider(t, 0, ^uint64(0), 123, 456789)
+	g := randomizer.New(source)
+	got := g.Telecom.String(randomizer.IMEI, randomizer.TelecomOptions{})
+	if len(got) != 15 || got[:14] != "98000123456789" || !luhnValid(got) || source.i != 4 {
+		t.Fatalf("IMEI = %q after %d draws", got, source.i)
 	}
 }
 
@@ -65,7 +91,7 @@ func TestTelecomICCIDWidths(t *testing.T) {
 			iin := "8912345"[:size]
 			options := randomizer.TelecomOptions{IIN: iin, Length: length}
 			for _, x := range []uint64{0, 1234567890123456, limit - 1} {
-				g := randomizer.FromSource(newSeqProvider(t, limit, ^uint64(0), x))
+				g := randomizer.New(newSeqProvider(t, limit, ^uint64(0), x))
 				var buf [24]byte
 				copy(buf[:], "id:")
 				buf[length+3] = 0xa5
@@ -105,6 +131,11 @@ func TestTelecomIMEISV(t *testing.T) {
 	got := randomizer.Telecom.String(randomizer.IMEISV, randomizer.TelecomOptions{TAC: "35123456", SVN: "07"})
 	if len(got) != 16 || !strings.HasPrefix(got, "35123456") || !strings.HasSuffix(got, "07") {
 		t.Fatalf("IMEISV with options = %q", got)
+	}
+	source := newSeqProvider(t, ^uint64(0), 123, 456789, 0, ^uint64(0))
+	g := randomizer.New(source)
+	if got := g.Telecom.String(randomizer.IMEISV, randomizer.TelecomOptions{}); got != "9800012345678998" || source.i != 5 {
+		t.Fatalf("IMEISV = %q after %d draws", got, source.i)
 	}
 }
 
@@ -155,7 +186,7 @@ func TestTelecomInvalidOptions(t *testing.T) {
 		{randomizer.ICCID, randomizer.TelecomOptions{Length: 17}},
 		{randomizer.ICCID, randomizer.TelecomOptions{Length: 21}},
 	}
-	g := randomizer.FromSource(newSeqProvider(t))
+	g := randomizer.New(newSeqProvider(t))
 	for _, tc := range cases {
 		if allocs := testing.AllocsPerRun(100, func() { benchTelecom = g.Telecom.Append(nil, tc.kind, tc.options) }); allocs != 0 {
 			t.Fatalf("invalid options %+v allocate %v times", tc.options, allocs)
@@ -201,10 +232,24 @@ func BenchmarkTelecomStringICCID(b *testing.B) {
 func TestICCIDSourceConsumption(t *testing.T) {
 	for length := 18; length <= 20; length++ {
 		source := newSeqProvider(t, ^uint64(0), 123456789)
-		g := randomizer.FromSource(source)
+		g := randomizer.New(source)
 		got := g.Telecom.String(randomizer.ICCID, randomizer.TelecomOptions{Length: length})
 		if len(got) != length || !strings.HasPrefix(got, "89998") || !luhnValid(got) || source.i != 2 {
 			t.Fatalf("length %d: %q after %d draws", length, got, source.i)
 		}
+	}
+}
+
+func BenchmarkTelecomAppendMEID(b *testing.B) {
+	b.ReportAllocs()
+	for b.Loop() {
+		benchTelecom = randomizer.Telecom.Append(benchBuffer[:0], randomizer.MEID, randomizer.TelecomOptions{})
+	}
+}
+
+func BenchmarkTelecomAppendIMEISV(b *testing.B) {
+	b.ReportAllocs()
+	for b.Loop() {
+		benchTelecom = randomizer.Telecom.Append(benchBuffer[:0], randomizer.IMEISV, randomizer.TelecomOptions{})
 	}
 }

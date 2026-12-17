@@ -2,7 +2,9 @@ package randomizer_test
 
 import (
 	"fmt"
+	"math/rand/v2"
 	"net"
+	"slices"
 	"testing"
 
 	"github.com/colduction/randomizer-go"
@@ -39,18 +41,55 @@ func ExampleWord_custom() {
 	fmt.Println(len(s))
 }
 
-func ExampleGenerator() {
-	fast := randomizer.New()
+func ExampleNew() {
+	r := randomizer.New(rand.NewPCG(1, 2))
+	fmt.Println(r.IntN(6) + 1)
+	fmt.Println(rand.New(r).NormFloat64())
+}
+
+func ExampleFillRange() {
+	type Temperature int16
+	var readings [24]Temperature
+	randomizer.FillRange(readings[:], -20, 41)
+	fmt.Println(readings)
+}
+
+func ExampleRand() {
+	fast := randomizer.NewFast()
 	fmt.Println(fast.Network.Addr(randomizer.IPv4Private).IsPrivate())
 	g := randomizer.NewSecure()
 	fmt.Println(g.Word.String(randomizer.Base64URLAlphabet, 32))
 	seeded := randomizer.NewSeeded([32]byte{1})
 	values := []int{1, 2, 3, 4}
-	seeded.Shuffle(values)
+	seeded.ShuffleSlice(values)
 	fmt.Println(values)
 }
 
 func TestExampleBehavior(t *testing.T) {
+	r := randomizer.New(rand.NewPCG(1, 2))
+	if face := r.IntN(6) + 1; face < 1 || face > 6 {
+		t.Fatal(face)
+	}
+	if !randomizer.NewFast().Network.Addr(randomizer.IPv4Private).IsPrivate() || !randomizer.Network.Addr(randomizer.IPv6Public).Is6() {
+		t.Fatal("address kind mismatch")
+	}
+	static := randomizer.Network.Hardware(nil, randomizer.HardwareBluetoothStatic, randomizer.HardwareOptions{})
+	aai := randomizer.Network.Hardware(nil, randomizer.HardwareMACAAI, randomizer.HardwareOptions{})
+	eli := randomizer.Network.Hardware(nil, randomizer.HardwareMACELI, randomizer.HardwareOptions{CID: [3]byte{0x0a, 0x1b, 0x2c}})
+	if static[0]&0xc0 != 0xc0 || aai[0]&0x0f != 0x02 || net.HardwareAddr(eli[:3]).String() != "0a:1b:2c" {
+		t.Fatal("hardware example produced an invalid prefix")
+	}
+	var readings [24]int16
+	randomizer.FillRange(readings[:], -20, 41)
+	if slices.Min(readings[:]) < -20 || slices.Max(readings[:]) > 40 {
+		t.Fatal(readings)
+	}
+	values := []int{1, 2, 3, 4}
+	randomizer.NewSeeded([32]byte{1}).ShuffleSlice(values)
+	slices.Sort(values)
+	if !slices.Equal(values, []int{1, 2, 3, 4}) {
+		t.Fatal(values)
+	}
 	prefix := randomizer.Network.Prefix(randomizer.IPv6CIDR, 56)
 	if !prefix.Contains(randomizer.Network.AddrIn(prefix)) {
 		t.Fatal("generated host is outside prefix")

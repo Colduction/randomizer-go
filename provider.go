@@ -9,9 +9,9 @@ import (
 )
 
 type provider interface {
-	Read([]byte) (int, error)
+	io.Reader
+	rand.Source
 	Uint32() uint32
-	Uint64() uint64
 }
 
 type fastProvider struct{}
@@ -59,10 +59,6 @@ type uint64Provider struct {
 	mu     sync.Mutex
 }
 
-func newUint64Provider(source rand.Source) *uint64Provider {
-	return &uint64Provider{stream: uint64Stream{source: source}}
-}
-
 func (p *uint64Provider) Read(out []byte) (int, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -105,10 +101,6 @@ func (s *readerStream) Uint64() uint64 {
 type readerProvider struct {
 	stream readerStream
 	mu     sync.Mutex
-}
-
-func newReaderProvider(reader io.Reader) *readerProvider {
-	return &readerProvider{stream: readerStream{reader: reader}}
 }
 
 func (p *readerProvider) Read(out []byte) (int, error) {
@@ -210,7 +202,7 @@ func fillRandomBytes(out []byte, p rand.Source) {
 }
 
 // Read fills the destination using the package's fast random source.
-// Use [Generator.Read] for a selected source or [NewSecure] for secrets.
+// Use [Rand.Read] for a selected source or [NewSecure] for secrets.
 func Read(out []byte) (int, error) {
 	fillFastBytes(out)
 	return len(out), nil

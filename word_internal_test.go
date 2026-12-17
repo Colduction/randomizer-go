@@ -49,7 +49,7 @@ func TestWordWeightedTransitionsExhaustive(t *testing.T) {
 							wordForRank(firstRank, uint64(len(dictionary))),
 							wordForRank(uint64(rank), uint64(bound)),
 						}}
-						w := WordGenerator{provider: FromSource(source).provider, mode: NoAdjacentRepeats}
+						w := WordGenerator{provider: New(source).provider, mode: NoAdjacentRepeats}
 						out := w.CustomBytes(dictionary, 2)
 						if out[0] != characters[previous] || out[1] == out[0] || source.i != 2 {
 							t.Fatalf("weights=%v previous=%d rank=%d output=%x source calls=%d", weights, previous, rank, out, source.i)
@@ -85,7 +85,7 @@ func TestWordIndependentTuplesExhaustive(t *testing.T) {
 				x = wordForRank(uint64(rank), uint64(bound))
 			}
 			source := &wordSequence{t: t, values: []uint64{x}}
-			w := WordGenerator{provider: FromSource(source).provider}
+			w := WordGenerator{provider: New(source).provider}
 			out := w.CustomBytes(dictionary, 3)
 			if seen[string(out)] || source.i != 1 {
 				t.Fatalf("base=%d rank=%d duplicate tuple=%x or source calls=%d", n, rank, out, source.i)
@@ -110,7 +110,7 @@ func TestWordForcedRejection(t *testing.T) {
 		{"AABC", NoAdjacentRepeats, []uint64{wordForRank(2, 4), 0, ^uint64(0)}, "BC"},
 	} {
 		source := &wordSequence{t: t, values: tc.values}
-		w := WordGenerator{provider: FromSource(source).provider, mode: tc.mode}
+		w := WordGenerator{provider: New(source).provider, mode: tc.mode}
 		if got := w.Custom(tc.dictionary, len(tc.want)); got != tc.want || source.i != len(tc.values) {
 			t.Fatalf("mode=%v dictionary=%q output=%q calls=%d, want %q/%d", tc.mode, tc.dictionary, got, source.i, tc.want, len(tc.values))
 		}
@@ -120,7 +120,7 @@ func TestWordForcedRejection(t *testing.T) {
 func TestWordExtremeSkewDoesNotRetry(t *testing.T) {
 	dictionary := append(bytes.Repeat([]byte{'A'}, 100000), 'B')
 	source := &wordSequence{t: t, values: []uint64{^uint64(0)}}
-	w := WordGenerator{provider: FromSource(source).provider, mode: NoAdjacentRepeats}
+	w := WordGenerator{provider: New(source).provider, mode: NoAdjacentRepeats}
 	out := w.CustomBytes(dictionary, 4096)
 	for i, c := range out {
 		want := byte('B')
@@ -138,7 +138,7 @@ func TestWordExtremeSkewDoesNotRetry(t *testing.T) {
 
 func TestWordPowerOfTwoUsesAllLanes(t *testing.T) {
 	source := &wordSequence{t: t, values: []uint64{0xfedcba9876543210}}
-	w := WordGenerator{provider: FromSource(source).provider}
+	w := WordGenerator{provider: New(source).provider}
 	if got := w.String(HexLowerAlphabet, 16); got != "0123456789abcdef" || source.i != 1 {
 		t.Fatalf("hex lanes=%q calls=%d", got, source.i)
 	}
@@ -186,10 +186,10 @@ func TestWordDictionaryBoundaries(t *testing.T) {
 				want[i] = eligible[rank]
 			}
 			source := &wordSequence{t: t, values: values}
-			w := FromSource(source).Word.WithMode(mode)
+			w := New(source).Word.WithMode(mode)
 			storage := make([]byte, len(want))
 			copy(storage, dictionary)
-			got := w.AppendCustomFromBytes(storage[:0], storage[:size], len(want))
+			got := w.AppendCustom(storage[:0], storage[:size], len(want))
 			if !bytes.Equal(got, want) || source.i != len(want) {
 				t.Fatalf("mode=%d size=%d differs from weighted ranks after %d draws", mode, size, source.i)
 			}
@@ -201,9 +201,56 @@ func TestWordConstantDictionaryNeedsNoEntropy(t *testing.T) {
 	for _, mode := range []WordMode{IndependentSymbols, NoAdjacentRepeats} {
 		for _, dictionary := range []string{"A", "AA", string(bytes.Repeat([]byte{'A'}, 300))} {
 			source := &wordSequence{t: t}
-			w := WordGenerator{provider: FromSource(source).provider, mode: mode}
+			w := WordGenerator{provider: New(source).provider, mode: mode}
 			if got := w.Custom(dictionary, 1); got != "A" {
 				t.Fatalf("mode=%v size=%d constant word=%q", mode, len(dictionary), got)
+			}
+		}
+	}
+}
+
+func TestWordDirectRefill(t *testing.T) {
+	dictionary := bytes.Repeat([]byte("AABC"), 128)
+	const first = 2<<18 | 2<<27 | 3<<36
+	for second, want := range map[uint64]string{
+		2 << 9:   "ABCAB",
+		3:        "ABCA",
+		3 | 3<<9: "ABC",
+	} {
+		var out [5]byte
+		source := &wordSequence{t: t, values: []uint64{first, second}}
+		p := New(source).provider
+		accepted := fillDirect(out[:], dictionary, NoAdjacentRepeats, p)
+		if got := string(out[:accepted]); got != want || source.i != 2 {
+			t.Fatalf("refill %d gave %q after %d draws, want %q after 2 draws", second, got, source.i, want)
+		}
+		if accepted < len(out) {
+			source.values = append(source.values, ^uint64(0), ^uint64(0))
+			fillWeighted(out[:], []byte("ABC"), []uint64{0, 256, 384, 512}, true, accepted, p)
+			continued := "ABCBC"
+			if accepted == 4 {
+				continued = "ABCAC"
+			}
+			if got := string(out[:]); got != continued || source.i != 2+len(out)-accepted {
+				t.Fatalf("continuation of %q gave %q", want, got)
+			}
+		}
+	}
+}
+
+func TestWordCumulativeRanks(t *testing.T) {
+	var cumulative [256]uint64
+	var total uint64
+	for i := range cumulative {
+		total += uint64(i%7 + 1)
+		cumulative[i] = total
+		var want int
+		for rank := range total {
+			if rank == cumulative[want] {
+				want++
+			}
+			if got := cumulativeIndex(cumulative[:i+1], rank); got != want {
+				t.Fatalf("size=%d rank=%d got %d, want %d", i+1, rank, got, want)
 			}
 		}
 	}

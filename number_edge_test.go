@@ -21,15 +21,15 @@ func TestNumericExtremaAndNamedTypes(t *testing.T) {
 	} {
 		low, high := min(bounds[0], bounds[1]), max(bounds[0], bounds[1])
 		var values [257]int64
-		g.FillIntInterval(values[:], bounds[0], bounds[1])
+		g.FillRange(values[:], bounds[0], bounds[1])
 		for _, got := range values {
 			if got < low || got >= high {
-				t.Fatalf("FillIntInterval(%v) = %d", bounds, got)
+				t.Fatalf("FillRange(%v) = %d", bounds, got)
 			}
 		}
 		for range 128 {
-			if got := g.IntInterval(bounds[0], bounds[1]); got < low || got >= high {
-				t.Fatalf("IntInterval(%v) = %d", bounds, got)
+			if got := g.Range(bounds[0], bounds[1]); got < low || got >= high {
+				t.Fatalf("Range(%v) = %d", bounds, got)
 			}
 		}
 	}
@@ -37,81 +37,81 @@ func TestNumericExtremaAndNamedTypes(t *testing.T) {
 		{0, math.MaxUint64}, {0, 1<<63 + 1}, {math.MaxUint64, 1}, {math.MaxUint64 - 1, math.MaxUint64}, {0, 1 << 63},
 	} {
 		var values [257]uint64
-		g.FillUintInterval(values[:], bounds[0], bounds[1])
+		g.FillRange(values[:], bounds[0], bounds[1])
 		for _, got := range values {
 			if got < min(bounds[0], bounds[1]) || got >= max(bounds[0], bounds[1]) {
-				t.Fatalf("FillUintInterval(%v) = %d", bounds, got)
+				t.Fatalf("FillRange(%v) = %d", bounds, got)
 			}
 		}
 	}
 	for range 128 {
-		if got := g.IntInterval(signedOctet(-128), signedOctet(127)); got == 127 {
+		if got := g.Range(signedOctet(-128), signedOctet(127)); got == 127 {
 			t.Fatalf("named signed interval = %d", got)
 		}
-		if got := g.UintInterval(unsignedOctet(1), unsignedOctet(255)); got == 0 || got == 255 {
+		if got := g.Range(unsignedOctet(1), unsignedOctet(255)); got == 0 || got == 255 {
 			t.Fatalf("named unsigned interval = %d", got)
 		}
 	}
 	var signed [257]signedOctet
 	var unsigned [257]unsignedOctet
-	g.FillIntInterval(signed[:], signedOctet(-128), signedOctet(127))
-	g.FillUintInterval(unsigned[:], unsignedOctet(1), unsignedOctet(255))
+	g.FillRange(signed[:], signedOctet(-128), signedOctet(127))
+	g.FillRange(unsigned[:], unsignedOctet(1), unsignedOctet(255))
 	if slices.Contains(signed[:], signedOctet(127)) || slices.Contains(unsigned[:], unsignedOctet(0)) || slices.Contains(unsigned[:], unsignedOctet(255)) {
 		t.Fatal("narrow bulk interval escaped bounds")
 	}
-	_ = g.Int[int16]()
-	_ = g.Int[int32]()
-	_ = g.Int[int]()
-	_ = g.Uint[uint16]()
-	_ = g.Uint[uint32]()
-	_ = g.Uint[uint]()
-	_ = g.Uint[uintptr]()
+	_ = g.Integer[int16]()
+	_ = g.Integer[int32]()
+	_ = g.Integer[int]()
+	_ = g.Integer[uint16]()
+	_ = g.Integer[uint32]()
+	_ = g.Integer[uint]()
+	_ = g.Integer[uintptr]()
 }
 
 func TestNumericConstantAndEmptyConsumeNoEntropy(t *testing.T) {
-	g := randomizer.FromSource(entropyForbidden{})
+	g := randomizer.New(entropyForbidden{})
 	var signed [33]int64
 	var unsigned [33]uint64
-	g.FillIntInterval(signed[:], int64(-9), int64(-9))
-	g.FillUintInterval(unsigned[:], uint64(7), uint64(8))
+	g.FillRange(signed[:], int64(-9), int64(-9))
+	g.FillRange(unsigned[:], uint64(7), uint64(8))
 	for i := range signed {
 		if signed[i] != -9 || unsigned[i] != 7 {
 			t.Fatal("constant fill differs")
 		}
 	}
-	if g.IntInterval(int64(-9), int64(-8)) != -9 || g.UintInterval(uint64(99), uint64(99)) != 99 {
+	if g.Range(int64(-9), int64(-8)) != -9 || g.Range(uint64(99), uint64(99)) != 99 {
 		t.Fatal("constant scalar differs")
 	}
-	g.FillInt([]int64(nil))
-	g.FillUint([]uint64(nil))
-	g.FillIntInterval([]int64(nil), -2, 2)
-	g.FillUintInterval([]uint64(nil), 1, 100)
+	g.Fill([]int64(nil))
+	g.Fill([]uint64(nil))
+	g.FillRange([]int64(nil), -2, 2)
+	g.FillRange([]uint64(nil), 1, 100)
 	g.FillFloat32(nil)
 	g.FillFloat64(nil)
 }
 
 func TestPackedNumericFill(t *testing.T) {
-	g := randomizer.FromSource(fixedProvider(0x0123456789abcdef))
+	g := randomizer.New(fixedProvider(0x0123456789abcdef))
 	var octets [9]uint8
-	g.FillUint(octets[:])
+	g.Fill(octets[:])
 	want := []uint8{0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23, 0x01, 0xef}
 	if !slices.Equal(octets[:], want) {
 		t.Fatalf("packed octets = %x", octets)
 	}
 	var signed [9]int8
-	g.FillInt(signed[:])
+	g.Fill(signed[:])
 	for i := range signed {
 		if signed[i] != int8(want[i]) {
 			t.Fatalf("signed octet %d = %d", i, signed[i])
 		}
 	}
 	var words [5]uint16
-	g.FillUint(words[:])
+	g.Fill(words[:])
 	if !slices.Equal(words[:], []uint16{0xcdef, 0x89ab, 0x4567, 0x0123, 0xcdef}) {
 		t.Fatalf("packed uint16 = %x", words)
 	}
 	var halves [3]uint32
-	g.FillUint(halves[:])
+	g.Fill(halves[:])
 	if !slices.Equal(halves[:], []uint32{0x89abcdef, 0x01234567, 0x89abcdef}) {
 		t.Fatalf("packed uint32 = %x", halves)
 	}
@@ -122,7 +122,7 @@ func TestFloatExactEndpoints(t *testing.T) {
 		word uint64
 		want float64
 	}{{0, 0}, {math.MaxUint64, 1 - 1.0/(1<<53)}} {
-		g := randomizer.FromSource(fixedProvider(tc.word))
+		g := randomizer.New(fixedProvider(tc.word))
 		if got := g.Float64(); got != tc.want {
 			t.Fatalf("Float64 = %.18g, want %.18g", got, tc.want)
 		}
@@ -134,7 +134,7 @@ func TestFloatExactEndpoints(t *testing.T) {
 			}
 		}
 	}
-	g := randomizer.FromSource(newSeqProvider(t, 0, math.MaxUint64))
+	g := randomizer.New(newSeqProvider(t, 0, math.MaxUint64))
 	if got := g.Float32(); got != 0 {
 		t.Fatalf("Float32 minimum = %g", got)
 	}
@@ -151,16 +151,16 @@ func TestFloatExactEndpoints(t *testing.T) {
 }
 
 func TestNumericBulkAllocs(t *testing.T) {
-	for _, g := range []*randomizer.Generator{randomizer.New(), randomizer.NewSeeded([32]byte{}), randomizer.NewSecure()} {
+	for _, g := range []*randomizer.Rand{randomizer.NewFast(), randomizer.NewSeeded([32]byte{}), randomizer.NewSecure()} {
 		var ints [257]int64
 		var uints [257]uint64
 		var f32 [257]float32
 		var f64 [257]float64
 		if got := testing.AllocsPerRun(100, func() {
-			g.FillInt(ints[:])
-			g.FillUint(uints[:])
-			g.FillIntInterval(ints[:], int64(-1000), int64(1000))
-			g.FillUintInterval(uints[:], uint64(7), uint64(1007))
+			g.Fill(ints[:])
+			g.Fill(uints[:])
+			g.FillRange(ints[:], int64(-1000), int64(1000))
+			g.FillRange(uints[:], uint64(7), uint64(1007))
 			g.FillFloat32(f32[:])
 			g.FillFloat64(f64[:])
 		}); got != 0 {
@@ -176,7 +176,7 @@ func FuzzNumericIntervals(f *testing.F) {
 	f.Fuzz(func(t *testing.T, low, high int64, length uint16) {
 		g := randomizer.NewSeeded([32]byte{1})
 		values := make([]int64, int(length)%513)
-		g.FillIntInterval(values, low, high)
+		g.FillRange(values, low, high)
 		if low > high {
 			low, high = high, low
 		}

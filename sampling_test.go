@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"math/bits"
 	"math/rand/v2"
@@ -16,6 +17,76 @@ import (
 type samplingScript struct {
 	words []uint64
 	next  int
+}
+
+func TestPerm(t *testing.T) {
+	for _, n := range []int{0, 1, 2, 3, 4, 17, 256, 1<<15 + 1} {
+		seed := [32]byte{1}
+		want := make([]int, n)
+		if err := NewSeeded(seed).SampleIndices(want, n); err != nil {
+			t.Fatal(err)
+		}
+		if got := NewSeeded(seed).Perm(n); got == nil || !slices.Equal(got, want) {
+			t.Fatalf("seeded permutation differs at n=%d", n)
+		}
+		got := Perm(n)
+		if got == nil || len(got) != n {
+			t.Fatalf("invalid result for n=%d", n)
+		}
+		slices.Sort(got)
+		for i, v := range got {
+			if i != v {
+				t.Fatalf("n=%d sorted index %d contains %d", n, i, v)
+			}
+		}
+	}
+	g := New(new(samplingScript))
+	if got := g.Perm(1); !slices.Equal(got, []int{0}) {
+		t.Fatal(got)
+	}
+	defer func() {
+		if recover() == nil {
+			t.Error("negative size did not panic")
+		}
+	}()
+	g.Perm(-1)
+}
+
+func TestShuffleCallback(t *testing.T) {
+	g := NewSeeded([32]byte{123})
+	for _, shuffle := range []func(int, func(int, int)){Shuffle, g.Shuffle} {
+		shuffle(0, nil)
+		shuffle(1, nil)
+		a := []int{1, 2, 3, 4, 5}
+		b := []int{-1, -2, -3, -4, -5}
+		var swaps int
+		shuffle(len(a), func(i, j int) {
+			_ = g.Uint64()
+			a[i], a[j] = a[j], a[i]
+			b[i], b[j] = b[j], b[i]
+			swaps++
+		})
+		if swaps != len(a)-1 {
+			t.Fatalf("got %d swaps", swaps)
+		}
+		for i := range a {
+			if a[i] != -b[i] {
+				t.Fatal("parallel slices lost alignment")
+			}
+		}
+		slices.Sort(a)
+		if !slices.Equal(a, []int{1, 2, 3, 4, 5}) {
+			t.Fatal(a)
+		}
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Fatal("negative shuffle size did not panic")
+				}
+			}()
+			shuffle(-1, nil)
+		}()
+	}
 }
 
 func (s *samplingScript) Read(dst []byte) (int, error) {
@@ -81,8 +152,8 @@ func TestShuffleExhaustive(t *testing.T) {
 			for i := range values {
 				values[i] = i
 			}
-			g := newGenerator(&samplingScript{words: words})
-			g.Shuffle(values)
+			g := newRand(&samplingScript{words: words})
+			g.ShuffleSlice(values)
 			if !validSample(values, n) {
 				t.Fatalf("shuffle of %d produced %v", n, values)
 			}
@@ -123,7 +194,7 @@ func TestShuffleBatchedExhaustive(t *testing.T) {
 				values[i] = byte(i)
 			}
 			source := &samplingScript{words: words}
-			FromSource(source).Shuffle(values[:n])
+			New(source).ShuffleSlice(values[:n])
 			if seen[values] || source.next != len(words) {
 				t.Fatalf("length %d: duplicate permutation or wrong word count for %v", n, values)
 			}
@@ -148,12 +219,12 @@ func TestShuffleBatchBoundaries(t *testing.T) {
 			words[i+1] = ^uint64(0)
 		}
 		source := &samplingScript{words: words}
-		FromSource(source).Shuffle(values)
+		New(source).ShuffleSlice(values)
 		if source.next < 2 || !slices.IsSorted(values) {
 			t.Fatalf("length %d: rejected batch changed order", n)
 		}
 		secure := NewSecure()
-		if got := testing.AllocsPerRun(3, func() { secure.Shuffle(values) }); got != 0 {
+		if got := testing.AllocsPerRun(3, func() { secure.ShuffleSlice(values) }); got != 0 {
 			t.Fatalf("length %d: %v allocations", n, got)
 		}
 		slices.Sort(values)
@@ -167,17 +238,17 @@ func TestShuffleBatchBoundaries(t *testing.T) {
 
 func TestShuffleLargeBoundFailure(t *testing.T) {
 	source := &samplingScript{words: []uint64{math.MaxUint64}}
-	g := FromSource(source)
+	g := New(source)
 	func() {
 		defer func() {
 			if got := recover(); got != "unexpected random draw" || source.next != 1 {
 				t.Fatalf("panic = %v after %d draws", got, source.next)
 			}
 		}()
-		g.Shuffle(make([]struct{}, 1<<30+1))
+		g.ShuffleSlice(make([]struct{}, 1<<30+1))
 	}()
 	source.words = append(source.words, 17)
-	if got := g.Uint[uint64](); got != 17 {
+	if got := g.Integer[uint64](); got != 17 {
 		t.Fatalf("word after failure = %d", got)
 	}
 }
@@ -222,7 +293,7 @@ func TestSampleIndicesExhaustive(t *testing.T) {
 			counts := make(map[string]int)
 			forEachSamplingPath(bounds, func(words []uint64) {
 				dst := make([]int, k)
-				g := newGenerator(&samplingScript{words: words})
+				g := newRand(&samplingScript{words: words})
 				if err := g.SampleIndices(dst, population); err != nil {
 					t.Fatal(err)
 				}
@@ -262,12 +333,14 @@ func TestSampleSparseExhaustive(t *testing.T) {
 					dst[i] = int(choice)
 				}
 				dense := slices.Clone(dst)
+				native := slices.Clone(dst)
 				small := slices.Clone(dst)
 				sampleSparse(dst, population)
 				sampleDense(dense, population)
+				samplePool(native, make([]int, population))
 				sampleSmallSparse(small, population)
-				if !slices.Equal(dst, dense) || !slices.Equal(dst, small) {
-					t.Fatalf("dense %v, stack %v and sparse %v differ", dense, small, dst)
+				if !slices.Equal(dst, dense) || !slices.Equal(dst, native) || !slices.Equal(dst, small) {
+					t.Fatalf("dense %v, native %v, stack %v and sparse %v differ", dense, native, small, dst)
 				}
 				if !validSample(dst, population) {
 					t.Fatalf("sparse sample %d of %d produced %v", k, population, dst)
@@ -295,10 +368,17 @@ func TestSampleFloydBatched(t *testing.T) {
 		for k := 1; k < population; k++ {
 			var bounds []uint64
 			want := 1
-			for i := 0; i < k; i += 2 {
+			for i := 0; i < k; {
 				bound := population - i
-				if i+1 < k {
-					bound *= population - i - 1
+				switch {
+				case i+4 <= k:
+					bound *= (bound - 1) * (bound - 2) * (bound - 3)
+					i += 4
+				case i+2 <= k:
+					bound *= bound - 1
+					i += 2
+				default:
+					i++
 				}
 				bounds = append(bounds, uint64(bound))
 				want *= bound
@@ -320,22 +400,75 @@ func TestSampleFloydBatched(t *testing.T) {
 }
 
 func TestSampleSparseCollisions(t *testing.T) {
-	for _, step := range []int{0, 128} {
-		choices := make([]int, 64)
-		for i := range choices {
-			choices[i] = 127 + i*step
+	for _, count := range []int{64, 256, 257} {
+		for _, step := range []int{0, 2048} {
+			choices := make([]int, count)
+			for i := range choices {
+				choices[i] = 2047 + (i/2)*step
+			}
+			want := slices.Clone(choices)
+			sampleSparse(want, math.MaxInt)
+			sampleSmallSparse(choices, math.MaxInt)
+			if !slices.Equal(choices, want) || !validSample(choices, math.MaxInt) {
+				t.Fatalf("length %d step %d: compact sample %v, want %v", count, step, choices, want)
+			}
 		}
-		want := slices.Clone(choices)
-		sampleSparse(want, math.MaxInt)
-		sampleSmallSparse(choices, math.MaxInt)
-		if !slices.Equal(choices, want) || !validSample(choices, math.MaxInt) {
-			t.Fatalf("step %d: stack sample %v, want %v", step, choices, want)
+	}
+}
+
+func TestSampleIndicesStorageBoundaries(t *testing.T) {
+	for _, count := range []int{17, 255, 256, 257, 65535, 65536} {
+		for _, population := range []int{4*count - 1, 4 * count, 4*count + 1, 1_000_000} {
+			g := NewSeeded([32]byte{7})
+			dst := make([]int, count)
+			if err := g.SampleIndices(dst, population); err != nil {
+				t.Fatal(err)
+			}
+			want := make([]int, count)
+			sampleChoices(want, population, &uint64Stream{source: rand.NewChaCha8([32]byte{7})})
+			pool := make([]int, population)
+			for i := range pool {
+				pool[i] = i
+			}
+			for i, j := range want {
+				if dst[i] != pool[j] {
+					t.Fatalf("draw %d of %d from %d: got %d, want %d", i, count, population, dst[i], pool[j])
+				}
+				pool[j] = pool[population-1-i]
+			}
+		}
+	}
+}
+
+func TestSampleIndicesRejectedBatch(t *testing.T) {
+	for count := 17; count <= 20; count++ {
+		for _, population := range []int{32767, 32768, 32769} {
+			draws := (count + 1) / 2
+			if population <= 1<<15 {
+				draws = count/4 + (count%4+1)/2
+			}
+			source := &samplingScript{words: make([]uint64, draws+1)}
+			for i := 1; i < len(source.words); i++ {
+				source.words[i] = math.MaxUint64
+			}
+			dst := make([]int, count)
+			if err := New(source).SampleIndices(dst, population); err != nil {
+				t.Fatal(err)
+			}
+			if source.next != len(source.words) {
+				t.Fatalf("length %d population %d: got %d draws, want %d", count, population, source.next, len(source.words))
+			}
+			for i, v := range dst {
+				if v != population-i-1 {
+					t.Fatalf("length %d population %d: rejected choice changed draw %d to %d", count, population, i, v)
+				}
+			}
 		}
 	}
 }
 
 func TestSampleChoices(t *testing.T) {
-	for _, count := range []int{8, 17, 64, 65, 257, 512} {
+	for _, count := range []int{8, 17, 18, 19, 64, 65, 257, 512} {
 		dst := make([]int, count)
 		if err := NewSecure().SampleIndices(dst, 1024); err != nil || !validSample(dst, 1024) {
 			t.Fatalf("secure count %d: %v, err %v", count, dst, err)
@@ -348,7 +481,7 @@ func TestSampleChoices(t *testing.T) {
 		}
 		source := &samplingScript{words: words}
 		dst := make([]int, 65)
-		if err := FromSource(source).SampleIndices(dst, population); err != nil {
+		if err := New(source).SampleIndices(dst, population); err != nil {
 			t.Fatal(err)
 		}
 		for i, v := range dst {
@@ -360,7 +493,7 @@ func TestSampleChoices(t *testing.T) {
 	for _, count := range []int{2, 17, 64, 65, 257} {
 		data := bytes.NewReader(bytes.Repeat([]byte{0xff}, 8*count))
 		dst := make([]int, count)
-		if err := FromReader(data).SampleIndices(dst, 1000); err != nil || data.Len() != 0 || !validSample(dst, 1000) {
+		if err := NewFromReader(data).SampleIndices(dst, 1000); err != nil || data.Len() != 0 || !validSample(dst, 1000) {
 			t.Fatalf("reader count %d: %v, %d bytes left, err %v", count, dst, data.Len(), err)
 		}
 		if err := NewSecure().SampleIndices(dst, math.MaxInt); err != nil || !validSample(dst, math.MaxInt) {
@@ -369,17 +502,37 @@ func TestSampleChoices(t *testing.T) {
 	}
 }
 
+func TestSampleIndicesShortReader(t *testing.T) {
+	var dst [17]int
+	data := bytes.NewReader(bytes.Repeat([]byte{0xff}, 8*len(dst)-1))
+	g := NewFromReader(data)
+	func() {
+		defer func() {
+			if got := recover(); got != io.ErrUnexpectedEOF {
+				t.Fatalf("short reader panic = %v", got)
+			}
+		}()
+		if err := g.SampleIndices(dst[:], 1025); err != nil {
+			t.Fatal(err)
+		}
+	}()
+	data.Reset(bytes.Repeat([]byte{0xff}, 8*len(dst)))
+	if err := g.SampleIndices(dst[:], 1025); err != nil || data.Len() != 0 || !validSample(dst[:], 1025) {
+		t.Fatalf("after panic: %v, %d bytes left, err %v", dst, data.Len(), err)
+	}
+}
+
 func TestShuffleFiniteReader(t *testing.T) {
 	data := bytes.NewReader(bytes.Repeat([]byte{0xff}, 16))
 	values := []int{1, 2, 3}
-	FromReader(data).Shuffle(values)
+	NewFromReader(data).ShuffleSlice(values)
 	if !slices.IsSorted(values) || data.Len() != 0 {
 		t.Fatalf("shuffle %v, %d bytes left", values, data.Len())
 	}
 }
 
 func TestSampleIndicesValidation(t *testing.T) {
-	g := newGenerator(&samplingScript{})
+	g := newRand(&samplingScript{})
 	for _, tc := range []struct {
 		population int
 		values     []int
@@ -407,12 +560,13 @@ func TestSampleIndicesValidation(t *testing.T) {
 	if err := g.SampleIndices(values, 1); err != nil || values[0] != 0 {
 		t.Fatalf("singleton sample = %v, %v", values, err)
 	}
-	g.Shuffle([]int{1})
-	g.Shuffle([]int(nil))
+	g.ShuffleSlice([]int{1})
+	g.ShuffleSlice([]int(nil))
 }
 
 func TestSampleIndicesBoundaries(t *testing.T) {
 	g := NewSeeded([32]byte{42})
+	const boundary = 1 << (bits.UintSize / 2)
 	for _, tc := range []struct {
 		population int
 		count      int
@@ -421,6 +575,9 @@ func TestSampleIndicesBoundaries(t *testing.T) {
 		{18, 17},
 		{128, 127},
 		{128, 128},
+		{boundary - 1, 257},
+		{boundary, 257},
+		{boundary + 1, 257},
 		{int(^uint(0) >> 1), 8},
 		{int(^uint(0) >> 1), 17},
 	} {
@@ -436,7 +593,7 @@ func TestSampleIndicesBoundaries(t *testing.T) {
 	if err := SampleIndices(values, 100); err != nil || !validSample(values, 100) {
 		t.Fatalf("default sample = %v, %v", values, err)
 	}
-	Shuffle(values)
+	ShuffleSlice(values)
 	if !validSample(values, 100) {
 		t.Fatalf("default shuffle = %v", values)
 	}
@@ -454,8 +611,8 @@ func TestSamplingReproducible(t *testing.T) {
 		if err := second.SampleIndices(b, 64); err != nil {
 			t.Fatal(err)
 		}
-		first.Shuffle(a)
-		second.Shuffle(b)
+		first.ShuffleSlice(a)
+		second.ShuffleSlice(b)
 		if !slices.Equal(a, b) {
 			t.Fatalf("matching seeded calls produced %v and %v", a, b)
 		}
@@ -473,7 +630,7 @@ func TestSamplingSharedGenerator(t *testing.T) {
 					t.Error(err)
 					return
 				}
-				g.Shuffle(values[:])
+				g.ShuffleSlice(values[:])
 				if !validSample(values[:], 64) {
 					t.Errorf("concurrent sample = %v", values)
 					return
@@ -486,7 +643,7 @@ func TestSamplingSharedGenerator(t *testing.T) {
 
 func TestSamplingSourceFailure(t *testing.T) {
 	source := &samplingScript{words: []uint64{wordForChoice(0, 3)}}
-	g := newGenerator(source)
+	g := newRand(source)
 	values := []int{-1, -1}
 	defer func() {
 		if recover() == nil {
@@ -502,13 +659,13 @@ func TestSamplingSourceFailure(t *testing.T) {
 func TestSamplingForcedRejection(t *testing.T) {
 	source := &samplingScript{words: []uint64{0, wordForChoice(1, 3), wordForChoice(0, 2)}}
 	values := []int{0, 1, 2}
-	newGenerator(source).Shuffle(values)
+	newRand(source).ShuffleSlice(values)
 	if !slices.Equal(values, []int{2, 0, 1}) || source.next != 3 {
 		t.Fatalf("shuffle rejection gives %v after %d draws", values, source.next)
 	}
 	source = &samplingScript{words: []uint64{0, wordForChoice(0, 3), wordForChoice(0, 4)}}
 	values = []int{-1, -1}
-	if err := newGenerator(source).SampleIndices(values, 4); err != nil {
+	if err := newRand(source).SampleIndices(values, 4); err != nil {
 		t.Fatal(err)
 	}
 	if !slices.Equal(values, []int{3, 0}) || source.next != 3 {
@@ -527,6 +684,13 @@ func TestSamplingAllocs(t *testing.T) {
 			t.Fatalf("sample length %d allocates %v times", count, got)
 		}
 	}
+	if got := testing.AllocsPerRun(100, func() {
+		if err := SampleIndices(values[:], math.MaxInt); err != nil {
+			panic(err)
+		}
+	}); got != 0 {
+		t.Fatalf("sparse sample allocates %v times", got)
+	}
 	var dense [512]int
 	if got := testing.AllocsPerRun(100, func() {
 		if err := SampleIndices(dense[:], 1024); err != nil {
@@ -535,7 +699,7 @@ func TestSamplingAllocs(t *testing.T) {
 	}); got != 0 {
 		t.Fatalf("dense sample allocates %v times", got)
 	}
-	if got := testing.AllocsPerRun(100, func() { Shuffle(values[:]) }); got != 0 {
+	if got := testing.AllocsPerRun(100, func() { ShuffleSlice(values[:]) }); got != 0 {
 		t.Fatalf("shuffle allocates %v times", got)
 	}
 }
@@ -544,8 +708,9 @@ func FuzzSampleIndices(f *testing.F) {
 	f.Add([]byte{1, 2, 3}, 64)
 	f.Add(make([]byte, 17), 128)
 	f.Add([]byte{9}, -1)
+	f.Add(make([]byte, 257), 1_000_000)
 	f.Fuzz(func(t *testing.T, data []byte, population int) {
-		if len(data) > 256 {
+		if len(data) > 512 {
 			return
 		}
 		population %= 1_000_001
@@ -553,7 +718,7 @@ func FuzzSampleIndices(f *testing.F) {
 		for i := range dst {
 			dst[i] = -1
 		}
-		g := FromSource(rand.NewPCG(uint64(len(data)), uint64(population)))
+		g := New(rand.NewPCG(uint64(len(data)), uint64(population)))
 		err := g.SampleIndices(dst, population)
 		if population < 0 || len(dst) > population {
 			if !errors.Is(err, ErrInvalidSample) {
@@ -570,12 +735,12 @@ func FuzzSampleIndices(f *testing.F) {
 	})
 }
 
-func BenchmarkShuffle(b *testing.B) {
+func BenchmarkShuffleSlice(b *testing.B) {
 	for _, size := range []int{16, 256, 4096} {
 		b.Run(fmt.Sprint(size), func(b *testing.B) {
 			for _, mode := range []string{"default", "seeded", "secure"} {
 				b.Run(mode, func(b *testing.B) {
-					var g *Generator
+					var g *Rand
 					switch mode {
 					case "seeded":
 						g = NewSeeded([32]byte{1})
@@ -588,7 +753,7 @@ func BenchmarkShuffle(b *testing.B) {
 					}
 					b.ReportAllocs()
 					for b.Loop() {
-						g.Shuffle(values)
+						g.ShuffleSlice(values)
 					}
 					runtime.KeepAlive(values)
 				})
@@ -630,12 +795,16 @@ func BenchmarkPartialSamples(b *testing.B) {
 		{"sparse17", 17, 1_000_000},
 		{"sparse64", 64, 1_000_000},
 		{"sparse65", 65, 1_000_000},
+		{"sparse256", 256, 1_000_000},
+		{"sparse4096", 4096, 1_000_000},
+		{"quarter", 4096, 16384},
+		{"large", 40960, 100000},
 		{"dense64", 64, 128},
 		{"dense512", 512, 1024},
 	} {
 		for _, mode := range []string{"fast", "secure"} {
 			b.Run(tc.name+"/"+mode, func(b *testing.B) {
-				g := New()
+				g := NewFast()
 				if mode == "secure" {
 					g = NewSecure()
 				}

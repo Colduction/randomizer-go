@@ -1,7 +1,11 @@
 package main
 
 import (
+	"context"
+	"encoding/csv"
 	"errors"
+	"flag"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -10,10 +14,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"testing/iotest"
+	"time"
 )
 
 const fixture = `Registry,Assignment,Organization Name,Organization Address
@@ -31,7 +37,7 @@ func TestSelectOUIs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	list := []vendor{v("Apple", `Apple, Inc\.`), v("Intel", `Intel Corporate`), v("VMware", `VMware, Inc\.`)}
+	list := []vendor{newVendor("Apple", "Apple, Inc."), newVendor("Intel", `Intel Corporate`), newVendor("VMware", "VMware, Inc.")}
 	entries, err := selectOUIs(rows, list, 2)
 	if err != nil {
 		t.Fatal(err)
@@ -45,7 +51,7 @@ func TestSelectOUIs(t *testing.T) {
 			t.Fatalf("entry %d = %x, want %x", i, e.oui, want[i])
 		}
 	}
-	if _, err := selectOUIs(rows, append(list, v("Missing", `Nobody`)), 2); err == nil {
+	if _, err := selectOUIs(rows, append(list, newVendor("Missing", `Nobody`)), 2); err == nil {
 		t.Fatal("unmatched vendor did not fail")
 	}
 }
@@ -99,9 +105,57 @@ func TestRenderInvalidComments(t *testing.T) {
 	}
 }
 
+func TestWriteTableErrors(t *testing.T) {
+	const source = "package randomizer"
+	file, err := parser.ParseFile(token.NewFileSet(), "oui_table.go", source, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, lines := range [][]int{{0, 0}, {0, 2, 1}, {0, len(source)}} {
+		var dst strings.Builder
+		err := writeTable(&dst, token.NewFileSet(), file, lines)
+		if err == nil || !strings.Contains(err.Error(), "line offsets") || dst.Len() != 0 {
+			t.Fatalf("lines %v produced %q, error %v", lines, dst.String(), err)
+		}
+	}
+	r, w := io.Pipe()
+	if err := r.CloseWithError(io.ErrShortWrite); err != nil {
+		t.Fatal(err)
+	}
+	err = writeTable(w, token.NewFileSet(), file, []int{0})
+	if closeErr := w.Close(); closeErr != nil {
+		t.Fatal(closeErr)
+	}
+	if !errors.Is(err, io.ErrShortWrite) {
+		t.Fatalf("formatter write error = %v", err)
+	}
+}
+
+type failingCloseBody func([]byte) (int, error)
+
+func (b failingCloseBody) Read(p []byte) (int, error) { return b(p) }
+
+func (failingCloseBody) Close() error { return io.ErrClosedPipe }
+
+func TestReadResponseCloseError(t *testing.T) {
+	resp := &http.Response{StatusCode: http.StatusOK, Body: failingCloseBody(strings.NewReader(fixture).Read)}
+	if rows, err := readResponse(defaultURL, resp); rows != nil || !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("close failure returned %v, %v", rows, err)
+	}
+	resp.Body = failingCloseBody(iotest.ErrReader(io.ErrUnexpectedEOF).Read)
+	if rows, err := readResponse(defaultURL, resp); rows != nil || !errors.Is(err, io.ErrUnexpectedEOF) || !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("combined read and close failure returned %v, %v", rows, err)
+	}
+	resp.StatusCode, resp.Status = http.StatusServiceUnavailable, "503 Service Unavailable"
+	resp.Body = failingCloseBody(iotest.ErrReader(io.ErrUnexpectedEOF).Read)
+	if rows, err := readResponse(defaultURL, resp); rows != nil || !errors.Is(err, io.ErrClosedPipe) || errors.Is(err, io.ErrUnexpectedEOF) || !strings.Contains(err.Error(), resp.Status) {
+		t.Fatalf("combined status and close failure returned %v, %v", rows, err)
+	}
+}
+
 func TestRegistryErrors(t *testing.T) {
 	for _, assignment := range []string{"", "00112233", "00112", "GG1122"} {
-		if _, err := selectOUIs([][2]string{{assignment, "Apple"}}, []vendor{v("Apple", "Apple")}, 1); err == nil {
+		if _, err := selectOUIs([][2]string{{assignment, "Apple"}}, []vendor{newVendor("Apple", "Apple")}, 1); err == nil {
 			t.Fatalf("accepted %q", assignment)
 		}
 	}
@@ -143,7 +197,7 @@ func TestRegistryRows(t *testing.T) {
 
 func TestRegistryDuplicateAssignments(t *testing.T) {
 	rows := [][2]string{{"000001", "A"}, {"000001", "A"}, {"000002", "A"}}
-	list := []vendor{v("A", "A")}
+	list := []vendor{newVendor("A", "A")}
 	for _, limit := range []int{-1, 0} {
 		if _, err := selectOUIs(rows, list, limit); err == nil {
 			t.Fatalf("accepted %d assignments", limit)
@@ -154,14 +208,76 @@ func TestRegistryDuplicateAssignments(t *testing.T) {
 		t.Fatalf("entries %v: %v", entries, err)
 	}
 	rows = append(rows, [2]string{"000001", "B"})
-	if _, err := selectOUIs(rows, append(list, v("B", "B")), 2); err == nil {
+	if _, err := selectOUIs(rows, append(list, newVendor("B", "B")), 2); err == nil {
 		t.Fatal("accepted conflicting registry assignments")
+	}
+	if _, err := selectOUIs(rows, append(list, newVendor("B", "A", "B")), 2); err == nil {
+		t.Fatal("accepted conflicting organization names")
+	}
+	for _, org := range []string{"a", "AB", "Company A", "A Company", ""} {
+		if _, err := selectOUIs([][2]string{{"000001", org}}, list, 1); err == nil {
+			t.Fatalf("matched organization %q", org)
+		}
+	}
+}
+
+func TestCommand(t *testing.T) {
+	if os.Getenv("OUIGEN_TEST_BAD_LIMIT") == "1" {
+		os.Args = []string{"ouigen", "-per-vendor=0"}
+		main()
+		return
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestCommand$")
+	cmd.Env = append(os.Environ(), "OUIGEN_TEST_BAD_LIMIT=1")
+	data, err := cmd.CombinedOutput()
+	if err == nil || !strings.Contains(string(data), "ouigen: per-vendor must be positive") {
+		t.Fatalf("bad limit returned %v, output %q", err, data)
+	}
+
+	var registry strings.Builder
+	writer := csv.NewWriter(&registry)
+	if err := writer.Write([]string{"Registry", "Assignment", "Organization Name"}); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	for _, vend := range vendors {
+		for _, org := range vend.organizations {
+			if err := writer.Write([]string{"MA-L", fmt.Sprintf("%06X", count), org}); err != nil {
+				t.Fatal(err)
+			}
+			count++
+		}
+	}
+	writer.Flush()
+	if err := writer.Error(); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, err := io.WriteString(w, registry.String()); err != nil {
+			t.Error(err)
+		}
+	}))
+	defer server.Close()
+	output := filepath.Join(t.TempDir(), "table.go")
+	args, flags := os.Args, flag.CommandLine
+	t.Cleanup(func() { os.Args, flag.CommandLine = args, flags })
+	os.Args = []string{"ouigen", "-o", output, "-url", server.URL, "-per-vendor", fmt.Sprint(count)}
+	flag.CommandLine = flag.NewFlagSet("ouigen", flag.ContinueOnError)
+	main()
+	data, err = os.ReadFile(output)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Count(string(data), "}, // "); got != count {
+		t.Fatalf("generated %d assignments, want %d", got, count)
 	}
 }
 
 func TestRunRegistry(t *testing.T) {
 	original := vendors
-	vendors = []vendor{v("Intel", "Intel Corporate")}
+	vendors = []vendor{newVendor("Intel", "Intel Corporate")}
 	t.Cleanup(func() { vendors = original })
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.Contains(r.UserAgent(), "ouigen") {
@@ -193,9 +309,36 @@ func TestRunRegistry(t *testing.T) {
 			t.Fatalf("accepted %q", url)
 		}
 	}
+	if err := run(t.TempDir(), server.URL, 1); err == nil {
+		t.Fatal("accepted directory as output file")
+	}
+	vendors[0].name = "invalid\ncomment"
+	if err := run(output, server.URL, 1); err == nil || !strings.Contains(err.Error(), "invalid text") {
+		t.Fatalf("invalid vendor name returned %v", err)
+	}
 	after, err := os.ReadFile(output)
 	if err != nil || string(src) != string(after) {
 		t.Fatalf("failed generation changed output: %v", err)
+	}
+}
+
+func BenchmarkSelectOUIs(b *testing.B) {
+	list := make([]vendor, len(vendors))
+	rows := make([][2]string, 4096)
+	for i := range list {
+		name := fmt.Sprintf("Vendor %d", i)
+		list[i] = newVendor(name, name)
+		rows[i] = [2]string{fmt.Sprintf("%06X", i), name}
+	}
+	for i := len(list); i < len(rows); i++ {
+		rows[i] = [2]string{"000000", "Unlisted organization"}
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		got, err := selectOUIs(rows, list, 3)
+		if err != nil || len(got) != len(list) {
+			b.Fatalf("selected %d vendors, want %d, error %v", len(got), len(list), err)
+		}
 	}
 }
 

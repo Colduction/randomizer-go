@@ -34,7 +34,7 @@ func TestSecureIntervalStream(t *testing.T) {
 			}
 			g := NewSecure()
 			got := make([]uint64, length+1)
-			g.FillUintInterval(got[:length], span, 0)
+			g.FillRange(got[:length], span, 0)
 			for _, x := range got[:length] {
 				if x >= span {
 					t.Fatalf("value %d outside [0,%d) for length %d", x, span, length)
@@ -43,13 +43,13 @@ func TestSecureIntervalStream(t *testing.T) {
 			if !canReplay {
 				continue
 			}
-			got[length] = g.Uint[uint64]()
+			got[length] = g.Integer[uint64]()
 
 			cryptotest.SetGlobalRandom(t, 123)
-			replay := FromReader(rand.Reader)
+			replay := NewFromReader(rand.Reader)
 			want := make([]uint64, length+1)
-			replay.FillUintInterval(want[:length], 0, span)
-			want[length] = replay.Uint[uint64]()
+			replay.FillRange(want[:length], 0, span)
+			want[length] = replay.Integer[uint64]()
 			if !slices.Equal(got, want) {
 				t.Fatalf("secure fill or following word differs for span=%d length=%d", span, length)
 			}
@@ -59,28 +59,28 @@ func TestSecureIntervalStream(t *testing.T) {
 
 func TestSecureIntegerFills(t *testing.T) {
 	g := NewSecure()
-	testSecureIntegerFill(t, g.FillInt[int8])
-	testSecureIntegerFill(t, g.FillInt[int16])
-	testSecureIntegerFill(t, g.FillInt[int32])
-	testSecureIntegerFill(t, g.FillInt[int64])
-	testSecureIntegerFill(t, g.FillInt[int])
-	testSecureIntegerFill(t, g.FillUint[uint8])
-	testSecureIntegerFill(t, g.FillUint[uint16])
-	testSecureIntegerFill(t, g.FillUint[uint32])
-	testSecureIntegerFill(t, g.FillUint[uint64])
-	testSecureIntegerFill(t, g.FillUint[uint])
-	testSecureIntegerFill(t, g.FillUint[uintptr])
-	testSecureIntegerFill(t, g.FillInt[secureInt8])
-	testSecureIntegerFill(t, g.FillInt[secureInt16])
-	testSecureIntegerFill(t, g.FillInt[secureInt32])
-	testSecureIntegerFill(t, g.FillInt[secureInt64])
-	testSecureIntegerFill(t, g.FillInt[secureInt])
-	testSecureIntegerFill(t, g.FillUint[secureUint8])
-	testSecureIntegerFill(t, g.FillUint[secureUint16])
-	testSecureIntegerFill(t, g.FillUint[secureUint32])
-	testSecureIntegerFill(t, g.FillUint[secureUint64])
-	testSecureIntegerFill(t, g.FillUint[secureUint])
-	testSecureIntegerFill(t, g.FillUint[secureUintptr])
+	testSecureIntegerFill(t, g.Fill[int8])
+	testSecureIntegerFill(t, g.Fill[int16])
+	testSecureIntegerFill(t, g.Fill[int32])
+	testSecureIntegerFill(t, g.Fill[int64])
+	testSecureIntegerFill(t, g.Fill[int])
+	testSecureIntegerFill(t, g.Fill[uint8])
+	testSecureIntegerFill(t, g.Fill[uint16])
+	testSecureIntegerFill(t, g.Fill[uint32])
+	testSecureIntegerFill(t, g.Fill[uint64])
+	testSecureIntegerFill(t, g.Fill[uint])
+	testSecureIntegerFill(t, g.Fill[uintptr])
+	testSecureIntegerFill(t, g.Fill[secureInt8])
+	testSecureIntegerFill(t, g.Fill[secureInt16])
+	testSecureIntegerFill(t, g.Fill[secureInt32])
+	testSecureIntegerFill(t, g.Fill[secureInt64])
+	testSecureIntegerFill(t, g.Fill[secureInt])
+	testSecureIntegerFill(t, g.Fill[secureUint8])
+	testSecureIntegerFill(t, g.Fill[secureUint16])
+	testSecureIntegerFill(t, g.Fill[secureUint32])
+	testSecureIntegerFill(t, g.Fill[secureUint64])
+	testSecureIntegerFill(t, g.Fill[secureUint])
+	testSecureIntegerFill(t, g.Fill[secureUintptr])
 }
 
 func testSecureIntegerFill[T Integers](t *testing.T, fill func([]T)) {
@@ -181,7 +181,7 @@ func TestSecureFillConcurrent(t *testing.T) {
 				floats   [257]float64
 			)
 			for range 32 {
-				g.FillUint(integers[:])
+				g.Fill(integers[:])
 				g.FillFloat64(floats[:])
 				for _, number := range floats {
 					if number < 0 || number >= 1 || math.IsNaN(float64(number)) {

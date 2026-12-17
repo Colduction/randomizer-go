@@ -49,7 +49,7 @@ func TestNetworkValueASNKinds(t *testing.T) {
 			t.Fatalf("Value(ASNPublic16) = %d is reserved", a)
 		}
 	}
-	g := randomizer.FromSource(newSeqProvider(t, 23456<<32, 100))
+	g := randomizer.New(newSeqProvider(t, 23456<<32, 100))
 	if got := g.Network.Value(randomizer.ASNPublic); got != 100 {
 		t.Fatalf("Value(ASNPublic) after rejection = %d, want 100", got)
 	}
@@ -57,7 +57,7 @@ func TestNetworkValueASNKinds(t *testing.T) {
 
 func TestNetworkValueFixedProvider(t *testing.T) {
 	const value fixedProvider = 0x0123456789abcdef
-	g := randomizer.FromSource(value)
+	g := randomizer.New(value)
 
 	if got, want := g.Network.Value(randomizer.VLANID), uint64(0x12); got != want {
 		t.Fatalf("Value(VLANID) = 0x%x, want 0x%x", got, want)

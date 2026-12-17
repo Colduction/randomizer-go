@@ -88,11 +88,11 @@ func (failingReader) Read(dst []byte) (int, error) {
 	return 1, io.ErrUnexpectedEOF
 }
 
-func TestGeneratorRoutesAndIsolatesSources(t *testing.T) {
+func TestRandRoutesAndIsolatesSources(t *testing.T) {
 	const value fixedProvider = 0x0123456789abcdef
-	g := randomizer.FromSource(value)
-	other := randomizer.FromSource(fixedProvider(99))
-	if g.Uint[uint64]() != uint64(value) || other.Uint[uint64]() != 99 {
+	g := randomizer.New(value)
+	other := randomizer.New(fixedProvider(99))
+	if g.Integer[uint64]() != uint64(value) || other.Integer[uint64]() != 99 {
 		t.Fatal("generator sources interfered")
 	}
 	first := g.Word.String(randomizer.HexLowerAlphabet, 16)
@@ -119,16 +119,16 @@ func TestConstructorBindsAllHandles(t *testing.T) {
 	reader := bytes.NewReader(data[:])
 	for _, tc := range []struct {
 		name         string
-		generator    *randomizer.Generator
+		generator    *randomizer.Rand
 		consumed     func() int
 		readConsumed int
 	}{
-		{"source", randomizer.FromSource(source), func() int { return int(source.calls * 8) }, 48},
-		{"reader", randomizer.FromReader(reader), func() int { return len(data) - reader.Len() }, 41},
+		{"source", randomizer.New(source), func() int { return int(source.calls * 8) }, 48},
+		{"reader", randomizer.NewFromReader(reader), func() int { return len(data) - reader.Len() }, 41},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			g := tc.generator
-			if tc.consumed() != 0 || g.Uint[uint64]() != 1 || tc.consumed() != 8 {
+			if tc.consumed() != 0 || g.Integer[uint64]() != 1 || tc.consumed() != 8 {
 				t.Fatal("construction or numeric binding consumed unexpected input")
 			}
 			if got := g.Word.String(randomizer.HexLowerAlphabet, 16); got != "2000000000000000" || tc.consumed() != 16 {
@@ -153,7 +153,7 @@ func TestConstructorBindsAllHandles(t *testing.T) {
 }
 
 func TestReadBoundaries(t *testing.T) {
-	for _, read := range []func([]byte) (int, error){randomizer.Read, randomizer.New().Read, randomizer.NewSecure().Read} {
+	for _, read := range []func([]byte) (int, error){randomizer.Read, randomizer.NewFast().Read, randomizer.NewSecure().Read} {
 		for n := 0; n <= 65; n++ {
 			var storage [67]byte
 			storage[0], storage[n+1] = 1, 2
@@ -163,7 +163,7 @@ func TestReadBoundaries(t *testing.T) {
 			}
 		}
 	}
-	for _, g := range []*randomizer.Generator{randomizer.New(), randomizer.NewSecure()} {
+	for _, g := range []*randomizer.Rand{randomizer.NewFast(), randomizer.NewSecure()} {
 		if x := g.Float32(); !(x >= 0) || !(x < 1) {
 			t.Fatalf("invalid float %g", x)
 		}
@@ -183,20 +183,20 @@ func TestSeededReadTails(t *testing.T) {
 		for i := 0; i < n; i += 8 {
 			binary.LittleEndian.PutUint64(want[i:], ref.Uint64())
 		}
-		if !bytes.Equal(out, want[:n]) || g.Uint[uint64]() != ref.Uint64() {
+		if !bytes.Equal(out, want[:n]) || g.Integer[uint64]() != ref.Uint64() {
 			t.Fatalf("length %d: source word alignment lost", n)
 		}
 	}
 }
 
-func TestGeneratorZeroAndNil(t *testing.T) {
-	var zero randomizer.Generator
-	for _, g := range []*randomizer.Generator{nil, &zero, randomizer.New()} {
+func TestRandZeroAndNil(t *testing.T) {
+	var zero randomizer.Rand
+	for _, g := range []*randomizer.Rand{nil, &zero, randomizer.NewFast()} {
 		var buf [17]byte
 		if n, err := g.Read(buf[:]); n != len(buf) || err != nil {
 			t.Fatalf("Read = %d, %v", n, err)
 		}
-		if got := g.UintInterval(uint64(7), uint64(7)); got != 7 {
+		if got := g.Range(uint64(7), uint64(7)); got != 7 {
 			t.Fatalf("equal interval = %d", got)
 		}
 	}
@@ -205,17 +205,17 @@ func TestGeneratorZeroAndNil(t *testing.T) {
 	}
 }
 
-func TestFromSourceFaithful(t *testing.T) {
+func TestNewFaithful(t *testing.T) {
 	const seed int64 = 42
-	g := randomizer.FromSource(rand.New(rand.NewSource(seed)))
+	g := randomizer.New(rand.New(rand.NewSource(seed)))
 	want := rand.New(rand.NewSource(seed))
 	for range 128 {
-		if got, expected := g.Uint[uint64](), want.Uint64(); got != expected {
+		if got, expected := g.Integer[uint64](), want.Uint64(); got != expected {
 			t.Fatalf("source adapter = %x, want %x", got, expected)
 		}
 	}
 	source := new(countingSource)
-	g = randomizer.FromSource(source)
+	g = randomizer.New(source)
 	if source.calls != 0 {
 		t.Fatal("constructor consumed entropy")
 	}
@@ -226,16 +226,16 @@ func TestFromSourceFaithful(t *testing.T) {
 	}
 }
 
-func TestFromSourceConcurrent(t *testing.T) {
+func TestNewConcurrent(t *testing.T) {
 	const workers, count = 16, 128
 	source := new(countingSource)
-	g := randomizer.FromSource(source)
+	g := randomizer.New(source)
 	results := make(chan uint64, workers*count)
 	var group sync.WaitGroup
 	for range workers {
 		group.Go(func() {
 			for range count {
-				results <- g.Uint[uint64]()
+				results <- g.Integer[uint64]()
 			}
 		})
 	}
@@ -253,29 +253,29 @@ func TestFromSourceConcurrent(t *testing.T) {
 	}
 }
 
-func TestFromSourcePanicUnlock(t *testing.T) {
+func TestNewPanicUnlock(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
-		draw  func(*randomizer.Generator)
+		draw  func(*randomizer.Rand)
 		words uint64
 	}{
-		{"scalar", func(g *randomizer.Generator) { _ = g.Uint[uint64]() }, 1},
-		{"read", func(g *randomizer.Generator) {
+		{"scalar", func(g *randomizer.Rand) { _ = g.Integer[uint64]() }, 1},
+		{"read", func(g *randomizer.Rand) {
 			var out [16]byte
 			_, _ = g.Read(out[:])
 		}, 2},
-		{"bulk", func(g *randomizer.Generator) {
+		{"bulk", func(g *randomizer.Rand) {
 			var out [4]uint64
-			g.FillUint(out[:])
+			g.Fill(out[:])
 		}, 4},
-		{"word", func(g *randomizer.Generator) {
+		{"word", func(g *randomizer.Rand) {
 			var out [16]byte
 			g.Word.Append(out[:0], randomizer.HexLowerAlphabet, len(out))
 		}, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			source := new(panicOnceSource)
-			g := randomizer.FromSource(source)
+			g := randomizer.New(source)
 			func() {
 				defer func() {
 					if got := recover(); got != "source failure" {
@@ -286,23 +286,23 @@ func TestFromSourcePanicUnlock(t *testing.T) {
 			}()
 			tc.draw(g)
 			tc.draw(g)
-			if got, want := g.Uint[uint64](), 2+2*tc.words; got != want || source.calls != want {
+			if got, want := g.Integer[uint64](), 2+2*tc.words; got != want || source.calls != want {
 				t.Fatalf("source after panic = %d, calls=%d, want %d", got, source.calls, want)
 			}
 		})
 	}
 }
 
-func TestFromReaderValues(t *testing.T) {
+func TestNewFromReaderValues(t *testing.T) {
 	data := make([]byte, 20)
 	for i := range data {
 		data[i] = byte(i + 1)
 	}
-	g := randomizer.FromReader(bytes.NewReader(data))
+	g := randomizer.NewFromReader(bytes.NewReader(data))
 	if got, want := g.Float32(), float32(0x040302)*(1.0/(1<<24)); got != want {
 		t.Fatalf("Float32 = %g, want %g", got, want)
 	}
-	if got := g.Uint[uint64](); got != 0x0c0b0a0908070605 {
+	if got := g.Integer[uint64](); got != 0x0c0b0a0908070605 {
 		t.Fatalf("Uint64 = %x", got)
 	}
 	var out [8]byte
@@ -311,9 +311,9 @@ func TestFromReaderValues(t *testing.T) {
 	}
 }
 
-func TestFromReaderFullReads(t *testing.T) {
+func TestNewFromReaderFullReads(t *testing.T) {
 	data := []byte("complete reader input")
-	g := randomizer.FromReader(iotest.OneByteReader(bytes.NewReader(data)))
+	g := randomizer.NewFromReader(iotest.OneByteReader(bytes.NewReader(data)))
 	out := make([]byte, len(data)+1)
 	if n, err := g.Read(out[:len(data)]); n != len(data) || err != nil || !bytes.Equal(out[:n], data) {
 		t.Fatalf("full read = %x, %d, %v", out[:n], n, err)
@@ -321,22 +321,22 @@ func TestFromReaderFullReads(t *testing.T) {
 	if n, err := g.Read(out[:1]); n != 0 || !errors.Is(err, io.EOF) {
 		t.Fatalf("exhausted read = %d, %v", n, err)
 	}
-	g = randomizer.FromReader(iotest.OneByteReader(bytes.NewReader(data)))
+	g = randomizer.NewFromReader(iotest.OneByteReader(bytes.NewReader(data)))
 	if n, err := g.Read(out); n != len(data) || !errors.Is(err, io.ErrUnexpectedEOF) || !bytes.Equal(out[:n], data) {
 		t.Fatalf("partial full read = %x, %d, %v", out[:n], n, err)
 	}
 }
 
-func TestFromReaderShortReadAndPanicUnlock(t *testing.T) {
-	g := randomizer.FromReader(failingReader{})
+func TestNewFromReaderShortReadAndPanicUnlock(t *testing.T) {
+	g := randomizer.NewFromReader(failingReader{})
 	var buf [8]byte
 	if n, err := g.Read(buf[:]); n != 1 || !errors.Is(err, io.ErrUnexpectedEOF) || buf[0] != 0xab {
 		t.Fatalf("partial read = %d, %v, %x", n, err, buf)
 	}
 	for _, draw := range []func(){
-		func() { _ = g.Uint[uint64]() },
+		func() { _ = g.Integer[uint64]() },
 		func() { _ = g.Float32() },
-		func() { g.FillUint(buf[:]) },
+		func() { g.Fill(buf[:]) },
 		func() { g.Word.Append(buf[:0], randomizer.Base64URLAlphabet, len(buf)) },
 	} {
 		func() {
@@ -353,19 +353,19 @@ func TestFromReaderShortReadAndPanicUnlock(t *testing.T) {
 	}
 }
 
-func TestFromReaderConcurrent(t *testing.T) {
+func TestNewFromReaderConcurrent(t *testing.T) {
 	const count = 1024
 	data := make([]byte, count*8)
 	for i := range count {
 		binary.LittleEndian.PutUint64(data[i*8:], uint64(i))
 	}
-	g := randomizer.FromReader(bytes.NewReader(data))
+	g := randomizer.NewFromReader(bytes.NewReader(data))
 	results := make(chan uint64, count)
 	var group sync.WaitGroup
 	for range 16 {
 		group.Go(func() {
 			var values [64]uint64
-			g.FillUint(values[:])
+			g.Fill(values[:])
 			for _, value := range values {
 				results <- value
 			}
@@ -382,10 +382,12 @@ func TestFromReaderConcurrent(t *testing.T) {
 	}
 }
 
-func TestFromConstructorsRejectNil(t *testing.T) {
-	for name, constructor := range map[string]func() *randomizer.Generator{
-		"source": func() *randomizer.Generator { return randomizer.FromSource(nil) },
-		"reader": func() *randomizer.Generator { return randomizer.FromReader(nil) },
+func TestConstructorsRejectNil(t *testing.T) {
+	for name, constructor := range map[string]func() *randomizer.Rand{
+		"source":        func() *randomizer.Rand { return randomizer.New(nil) },
+		"reader":        func() *randomizer.Rand { return randomizer.NewFromReader(nil) },
+		"nilRandSource": func() *randomizer.Rand { return randomizer.New((*randomizer.Rand)(nil)) },
+		"nilRandReader": func() *randomizer.Rand { return randomizer.NewFromReader((*randomizer.Rand)(nil)) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			defer func() {
@@ -398,14 +400,79 @@ func TestFromConstructorsRejectNil(t *testing.T) {
 	}
 }
 
+func TestRandStandardSource(t *testing.T) {
+	seed := [32]byte{1, 2, 3}
+	g := randomizer.NewSeeded(seed)
+	r := randv2.New(g)
+	ref := randv2.New(randv2.NewChaCha8(seed))
+	for range 256 {
+		if r.Uint64() != ref.Uint64() || g.Uint32() != ref.Uint32() || r.IntN(23) != ref.IntN(23) {
+			t.Fatal("standard source lost word alignment")
+		}
+	}
+	var reader io.Reader = g
+	var buf [8]byte
+	if _, err := io.ReadFull(reader, buf[:]); err != nil || binary.LittleEndian.Uint64(buf[:]) != ref.Uint64() {
+		t.Fatalf("reader lost word alignment, error %v", err)
+	}
+}
+
+func TestRandAdapters(t *testing.T) {
+	source := new(countingSource)
+	g := randomizer.New(source)
+	fromWords := randomizer.New(g)
+	fromBytes := randomizer.NewFromReader(g)
+	if source.calls != 0 || fromWords.Uint64() != 1 || fromBytes.Uint32() != 2 || g.Uint64() != 3 {
+		t.Fatal("nested source changed word consumption")
+	}
+	*g = *fromWords
+	if got := g.Uint64(); got != 4 {
+		t.Fatalf("rebound source = %d", got)
+	}
+	var input [13]byte
+	binary.LittleEndian.PutUint64(input[:8], 123)
+	binary.LittleEndian.PutUint32(input[8:12], 456)
+	input[12] = 7
+	r := bytes.NewReader(input[:])
+	g = randomizer.NewFromReader(r)
+	fromWords = randomizer.New(g)
+	fromBytes = randomizer.NewFromReader(g)
+	if r.Len() != len(input) || fromWords.Uint64() != 123 || fromBytes.Uint32() != 456 {
+		t.Fatal("nested reader changed byte consumption")
+	}
+	*g = *fromBytes
+	var out [3]byte
+	if n, err := g.Read(out[:]); n != 1 || !errors.Is(err, io.ErrUnexpectedEOF) || out[0] != 7 {
+		t.Fatalf("nested read = %x, %d, %v", out, n, err)
+	}
+}
+
+func TestNestedReaderWordFailure(t *testing.T) {
+	data := bytes.NewBuffer([]byte{0xab})
+	g := randomizer.New(randomizer.NewFromReader(data))
+	func() {
+		defer func() {
+			err, ok := recover().(error)
+			if !ok || !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Fatalf("short source word returned %v", err)
+			}
+		}()
+		_, _ = g.Read(make([]byte, 1))
+	}()
+	data.Write(binary.LittleEndian.AppendUint64(nil, 42))
+	if got := g.Uint64(); got != 42 {
+		t.Fatalf("source after panic returned %d", got)
+	}
+}
+
 func TestTypedNilDoesNotSelectFastSource(t *testing.T) {
 	var (
 		source *countingSource
 		reader *bytes.Reader
 	)
-	for name, g := range map[string]*randomizer.Generator{
-		"source": randomizer.FromSource(source),
-		"reader": randomizer.FromReader(reader),
+	for name, g := range map[string]*randomizer.Rand{
+		"source": randomizer.New(source),
+		"reader": randomizer.NewFromReader(reader),
 	} {
 		t.Run(name, func(t *testing.T) {
 			defer func() {
@@ -413,17 +480,17 @@ func TestTypedNilDoesNotSelectFastSource(t *testing.T) {
 					t.Error("typed nil silently selected a usable source")
 				}
 			}()
-			_ = g.Uint[uint64]()
+			_ = g.Integer[uint64]()
 		})
 	}
 }
 
-func TestSeededGeneratorMatchesChaCha8(t *testing.T) {
+func TestNewSeededMatchesChaCha8(t *testing.T) {
 	seed := [32]byte{1, 2, 3, 4}
 	g := randomizer.NewSeeded(seed)
 	want := randv2.NewChaCha8(seed)
 	for range 256 {
-		if got, expected := g.Uint[uint64](), want.Uint64(); got != expected {
+		if got, expected := g.Integer[uint64](), want.Uint64(); got != expected {
 			t.Fatalf("seeded word = %x, want %x", got, expected)
 		}
 	}
@@ -435,14 +502,14 @@ func TestSeededGeneratorMatchesChaCha8(t *testing.T) {
 	}
 }
 
-func TestGeneratorSharedBuiltins(t *testing.T) {
-	for _, g := range []*randomizer.Generator{
-		randomizer.New(),
+func TestRandSharedBuiltins(t *testing.T) {
+	for _, g := range []*randomizer.Rand{
+		randomizer.NewFast(),
 		randomizer.NewSeeded([32]byte{}),
 		randomizer.NewSecure(),
-		randomizer.FromSource(randv2.NewPCG(1, 2)),
-		randomizer.FromReader(randv2.NewChaCha8([32]byte{1})),
-		randomizer.FromReader(cryptorand.Reader),
+		randomizer.New(randv2.NewPCG(1, 2)),
+		randomizer.NewFromReader(randv2.NewChaCha8([32]byte{1})),
+		randomizer.NewFromReader(cryptorand.Reader),
 	} {
 		words := g.Word
 		noAdjacent := words.WithMode(randomizer.NoAdjacentRepeats)
@@ -454,8 +521,8 @@ func TestGeneratorSharedBuiltins(t *testing.T) {
 				var values [16]uint64
 				var out [64]byte
 				for range 32 {
-					g.FillUint(values[:])
-					g.FillUintInterval(values[:], uint64(3), uint64(997))
+					g.Fill(values[:])
+					g.FillRange(values[:], uint64(3), uint64(997))
 					words.Append(out[:0], randomizer.AlphaNumericAlphabet, 64)
 					noAdjacent.Append(out[:0], randomizer.DecimalAlphabet, 64)
 					network.IP(out[:0], randomizer.IPv6Public)

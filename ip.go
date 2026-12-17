@@ -2,6 +2,7 @@ package randomizer
 
 import (
 	"encoding/binary"
+	"math/bits"
 	"net"
 )
 
@@ -12,7 +13,7 @@ const (
 	// IPv4Any identifies a fully random 4-byte IPv4 address.
 	IPv4Any IPKind = iota
 
-	// IPv4Private identifies an RFC 1918 private IPv4 address; each of the
+	// IPv4Private identifies an RFC 1918 private IPv4 address. Each of the
 	// three blocks is equally likely.
 	IPv4Private
 
@@ -73,7 +74,7 @@ const (
 	IPv4CGNAT
 
 	// IPv4Documentation identifies an RFC 5737 address in 192.0.2.0/24,
-	// 198.51.100.0/24, or 203.0.113.0/24; each block is equally likely.
+	// 198.51.100.0/24, or 203.0.113.0/24. Each block is equally likely.
 	IPv4Documentation
 
 	// IPv6Documentation identifies an RFC 3849 address in 2001:db8::/32.
@@ -90,60 +91,47 @@ const (
 	IPv6RealmLocalMulticast
 )
 
-var ipKindLen = [...]uint8{
-	IPv4Any: 4, IPv4Private: 4, IPv4LinkLocal: 4, IPv4Multicast: 4, IPv4Public: 4,
-	IPv6Any: 16, IPv6Global: 16, IPv6LinkLocal: 16, IPv6SiteLocal: 16, IPv6UniqueLocal: 16,
-	IPv6InterfaceLocalMulticast: 16, IPv6LinkLocalMulticast: 16, IPv6AdminLocalMulticast: 16,
-	IPv6SiteLocalMulticast: 16, IPv6OrgLocalMulticast: 16, IPv6GlobalMulticast: 16,
-	IPv4Loopback: 4, IPv4CGNAT: 4, IPv4Documentation: 4,
-	IPv6Documentation: 16, IPv6Public: 16, IPv6RealmLocalMulticast: 16,
-}
-
-func ipLen(kind IPKind) int {
-	if int(kind) < len(ipKindLen) && ipKindLen[kind] != 0 {
-		return int(ipKindLen[kind])
+func isIPv6(kind IPKind) bool {
+	switch kind {
+	case IPv6Any, IPv6Global, IPv6LinkLocal, IPv6SiteLocal, IPv6UniqueLocal, IPv6Documentation, IPv6Public,
+		IPv6InterfaceLocalMulticast, IPv6LinkLocalMulticast, IPv6RealmLocalMulticast,
+		IPv6AdminLocalMulticast, IPv6SiteLocalMulticast, IPv6OrgLocalMulticast, IPv6GlobalMulticast:
+		return true
 	}
-	return net.IPv4len
-}
-
-func putIPv4(b []byte, x uint32) {
-	binary.BigEndian.PutUint32(b, x)
+	return false
 }
 
 // IP writes a random address selected by kind into dst and returns it.
 // It allocates only when dst capacity is too small for the selected address.
 // Unknown kinds produce [IPv4Any].
 func (g NetworkGenerator) IP(dst []byte, kind IPKind) net.IP {
-	b := fixedBytes(dst, ipLen(kind))
-	if g.provider == nil {
-		fillIP(b, kind, fastProvider{})
-	} else {
-		g.fillIP(b, kind)
+	if isIPv6(kind) {
+		b := fixedBytes(dst, net.IPv6len)
+		g.fillIPv6((*[net.IPv6len]byte)(b), kind)
+		return net.IP(b)
 	}
+	b := fixedBytes(dst, net.IPv4len)
+	g.fillIPv4((*[net.IPv4len]byte)(b), kind)
 	return net.IP(b)
 }
 
-func (g NetworkGenerator) fillIP(dst []byte, kind IPKind) {
-	if _, secure := g.provider.(cryptoProvider); secure && kind == IPv6Public {
-		for {
-			hi, lo := g.addressWords()
-			hi = hi&^(7<<61) | 1<<61
-			if isPublicIPv6(hi) && !reservedInterfaceID(lo) {
-				binary.BigEndian.PutUint64(dst, hi)
-				binary.BigEndian.PutUint64(dst[8:], lo)
-				return
-			}
-		}
+func (g NetworkGenerator) fillIPv4(b *[net.IPv4len]byte, kind IPKind) {
+	var (
+		word uint64
+		p    provider
+	)
+	if g.provider == nil {
+		word = fastProvider{}.Uint64()
+		p = fastProvider{}
+	} else {
+		s := openProvider(g.provider)
+		defer s.close()
+		word = s.Uint64()
+		p = s.provider
 	}
-	s := openProvider(g.provider)
-	defer s.close()
-	fillIP(dst, kind, s.provider)
-}
-
-func fillIP(b []byte, kind IPKind, p provider) {
 	switch kind {
 	case IPv4Private:
-		x := boundedFrom(p.Uint64(), 3<<24, p)
+		x := boundedFrom(word, 3<<24, p)
 		switch x >> 24 {
 		case 0:
 			b[0], b[1] = 10, byte(x>>16)
@@ -154,35 +142,33 @@ func fillIP(b []byte, kind IPKind, p provider) {
 		}
 		b[2], b[3] = byte(x>>8), byte(x)
 	case IPv4LinkLocal:
-		x := p.Uint64()
-		for byte(x) == 0 || byte(x) == 255 {
-			x = p.Uint64()
+		for byte(word) == 0 || byte(word) == 255 {
+			word = p.Uint64()
 		}
-		b[0], b[1], b[2], b[3] = 169, 254, byte(x), byte(x>>8)
+		b[0], b[1], b[2], b[3] = 169, 254, byte(word), byte(word>>8)
 	case IPv4Multicast:
-		x := uint32(p.Uint64())
+		x := uint32(word)
 		b[0] = 0xe0 | (byte(x) & 0x0f)
 		b[1], b[2], b[3] = byte(x>>8), byte(x>>16), byte(x>>24)
 	case IPv4Public:
-		x := p.Uint64()
-		a := uint32(x)
+		a := uint32(word)
 		if !isPublicIPv4(a) {
-			for a = uint32(x >> 32); !isPublicIPv4(a); a = uint32(p.Uint64()) {
+			for a = uint32(word >> 32); !isPublicIPv4(a); a = uint32(p.Uint64()) {
 			}
 		}
-		putIPv4(b, a)
+		binary.BigEndian.PutUint32(b[:], a)
 	case IPv4Loopback:
-		x := uint32(p.Uint64()) & 0xffffff
+		x := uint32(word) & 0xffffff
 		for x == 0 || x == 0xffffff {
 			x = uint32(p.Uint64()) & 0xffffff
 		}
-		putIPv4(b, 127<<24|x)
+		binary.BigEndian.PutUint32(b[:], 127<<24|x)
 	case IPv4CGNAT:
-		x := uint32(p.Uint64())
+		x := uint32(word)
 		b[0], b[1] = 100, 64|(byte(x)&0x3f)
 		b[2], b[3] = byte(x>>8), byte(x>>16)
 	case IPv4Documentation:
-		v := boundedFrom(p.Uint64(), 3*256, p)
+		v := boundedFrom(word, 3*256, p)
 		switch v >> 8 {
 		case 0:
 			b[0], b[1], b[2] = 192, 0, 2
@@ -192,40 +178,72 @@ func fillIP(b []byte, kind IPKind, p provider) {
 			b[0], b[1], b[2] = 203, 0, 113
 		}
 		b[3] = byte(v)
-	case IPv6Any:
-		fillRandomBytes(b, p)
-	case IPv6Global:
-		fillRandomBytes(b, p)
-		b[0] = (b[0] & 0x1f) | 0x20
-	case IPv6LinkLocal:
-		binary.BigEndian.PutUint64(b, 0xfe80<<48)
-		binary.LittleEndian.PutUint64(b[8:], p.Uint64())
-	case IPv6SiteLocal:
-		fillRandomBytes(b, p)
-		b[0] = 0xfe
-		b[1] = (b[1] & 0x3f) | 0xc0
-	case IPv6UniqueLocal:
-		fillRandomBytes(b, p)
-		b[0] = 0xfd
-	case IPv6Documentation:
-		fillRandomBytes(b, p)
-		b[0], b[1], b[2], b[3] = 0x20, 0x01, 0x0d, 0xb8
-	case IPv6Public:
-		hi := ipv6Prefix(kind, p)
-		lo := p.Uint64()
-		for reservedInterfaceID(lo) {
-			lo = p.Uint64()
-		}
-		binary.BigEndian.PutUint64(b, hi)
-		binary.BigEndian.PutUint64(b[8:], lo)
-	case IPv6InterfaceLocalMulticast, IPv6LinkLocalMulticast, IPv6RealmLocalMulticast,
-		IPv6AdminLocalMulticast, IPv6SiteLocalMulticast, IPv6OrgLocalMulticast, IPv6GlobalMulticast:
-		fillRandomBytes(b, p)
-		b[0] = 0xff
-		b[1] = 0x10 | multicastScope(kind)
 	default:
-		putIPv4(b, uint32(p.Uint64()))
+		binary.BigEndian.PutUint32(b[:], uint32(word))
 	}
+}
+
+func (g NetworkGenerator) fillIPv6(b *[net.IPv6len]byte, kind IPKind) {
+	switch kind {
+	case IPv6LinkLocal:
+		binary.BigEndian.PutUint64(b[:], 0xfe80<<48)
+		binary.LittleEndian.PutUint64(b[8:], providerOrDefault(g.provider).Uint64())
+		return
+	case IPv6Public:
+		hi, lo := g.publicIPv6()
+		binary.BigEndian.PutUint64(b[:], hi)
+		binary.BigEndian.PutUint64(b[8:], lo)
+		return
+	}
+	var hi uint64
+	if g.provider == nil {
+		hi = bits.ReverseBytes64(fastProvider{}.Uint64())
+		binary.LittleEndian.PutUint64(b[8:], fastProvider{}.Uint64())
+	} else {
+		s := openProvider(g.provider)
+		defer s.close()
+		fillRandomBytes(b[:], s.provider)
+		hi = binary.BigEndian.Uint64(b[:])
+	}
+	binary.BigEndian.PutUint64(b[:], ipv6Prefix(kind, hi))
+}
+
+func ipv6Prefix(kind IPKind, hi uint64) uint64 {
+	switch kind {
+	case IPv6Any:
+		return hi
+	case IPv6Global:
+		return hi&^(7<<61) | 1<<61
+	case IPv6SiteLocal:
+		return hi&0x003fffffffffffff | 0xfec0<<48
+	case IPv6UniqueLocal:
+		return hi&0x00ffffffffffffff | 0xfd<<56
+	case IPv6Documentation:
+		return 0x20010db8<<32 | uint64(uint32(hi))
+	default:
+		return hi&0x0000ffffffffffff | 0xff10<<48 | uint64(multicastScope(kind))<<48
+	}
+}
+
+func (g NetworkGenerator) publicIPv6() (uint64, uint64) {
+	switch g.provider.(type) {
+	case nil, cryptoProvider:
+		for {
+			hi, lo := g.addressWords()
+			hi = hi&^(7<<61) | 1<<61
+			if isPublicIPv6(hi) && !reservedInterfaceID(lo) {
+				return hi, lo
+			}
+		}
+	}
+	s := openProvider(g.provider)
+	defer s.close()
+	hi := publicIPv6Prefix(s.provider)
+	lo := s.Uint64()
+	for reservedInterfaceID(lo) {
+		lo = s.Uint64()
+	}
+	return hi, lo
 }
 
 func multicastScope(kind IPKind) byte {
@@ -317,7 +335,7 @@ func isPublicIPv6(hi uint64) bool {
 // interface identifier is the RFC 4291 modified EUI-64 of mac. mac must be a
 // 6-byte MAC address or an 8-byte EUI-64. Supported kinds are
 // [IPv6LinkLocal], [IPv6Global], [IPv6Public], [IPv6UniqueLocal],
-// [IPv6SiteLocal], and [IPv6Documentation]; other kinds or lengths return nil.
+// [IPv6SiteLocal], and [IPv6Documentation]. Other kinds or lengths return nil.
 // A reserved interface identifier also returns nil for [IPv6Public].
 // The source may overlap the destination. Invalid input leaves the destination unchanged.
 func (g NetworkGenerator) IPv6EUI64(dst []byte, kind IPKind, mac net.HardwareAddr) net.IP {
@@ -334,34 +352,26 @@ func (g NetworkGenerator) IPv6EUI64(dst []byte, kind IPKind, mac net.HardwareAdd
 	if kind == IPv6Public && reservedInterfaceID(binary.BigEndian.Uint64(iid[:])) {
 		return nil
 	}
-	s := openProvider(g.provider)
-	defer s.close()
-	hi := ipv6Prefix(kind, s.provider)
+	hi := uint64(0xfe80 << 48)
+	if kind == IPv6Public {
+		s := openProvider(g.provider)
+		defer s.close()
+		hi = publicIPv6Prefix(s.provider)
+	} else if kind != IPv6LinkLocal {
+		hi = ipv6Prefix(kind, providerOrDefault(g.provider).Uint64())
+	}
 	b := fixedBytes(dst, net.IPv6len)
 	binary.BigEndian.PutUint64(b, hi)
 	copy(b[8:], iid[:])
 	return net.IP(b)
 }
 
-func ipv6Prefix(kind IPKind, p provider) uint64 {
-	switch kind {
-	case IPv6LinkLocal:
-		return 0xfe80 << 48
-	case IPv6Documentation:
-		return 0x20010db8<<32 | uint64(uint32(p.Uint64()))
-	case IPv6UniqueLocal:
-		return p.Uint64()&0x00ffffffffffffff | 0xfd<<56
-	case IPv6SiteLocal:
-		return p.Uint64()&0x003fffffffffffff | 0xfec0<<48
-	case IPv6Public:
-		for {
-			hi := p.Uint64()&^(7<<61) | 1<<61
-			if isPublicIPv6(hi) {
-				return hi
-			}
+func publicIPv6Prefix(p provider) uint64 {
+	for {
+		hi := p.Uint64()&^(7<<61) | 1<<61
+		if isPublicIPv6(hi) {
+			return hi
 		}
-	default:
-		return p.Uint64()&^(7<<61) | 1<<61
 	}
 }
 
